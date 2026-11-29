@@ -379,6 +379,22 @@ export function isSourceChangedError(error: unknown): boolean {
     errorText(error),
   );
 }
+/** Whether two JSON values are equal regardless of object key order. Tables
+ * read back from TOML have sorted keys, while edited form values keep the
+ * order in which fields were added. */
+export function sameData(a: unknown, b: unknown): boolean {
+  return JSON.stringify(sortKeys(a)) === JSON.stringify(sortKeys(b));
+}
+function sortKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeys);
+  if (!value || typeof value !== "object") return value;
+  const table = value as Record<string, unknown>;
+  return Object.fromEntries(
+    Object.keys(table)
+      .sort()
+      .map((key) => [key, sortKeys(table[key])]),
+  );
+}
 export function relativeTime(seconds: number | null | undefined): string {
   if (!seconds) return "No completed sync yet";
   const minutes = Math.max(0, Math.floor((Date.now() / 1000 - seconds) / 60));

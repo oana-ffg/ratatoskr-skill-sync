@@ -4,6 +4,7 @@
     api,
     agentName,
     title,
+    sameData,
     type Snapshot,
     type StructuredSource,
     type Table,
@@ -34,6 +35,12 @@
   // What each file the form edits holds on disk, as serialized when last read.
   // A newly added machine profile has no entry until it is first written.
   let saved = $state.raw<Record<string, string> | null>(null);
+  // Saves whose outcome is unknown, by file: the hash they replaced and the
+  // values sent, serialized. Such a file may hold them on disk although its
+  // baseline does not, so it stays unsaved until the next save reconciles it.
+  let attempts = $state.raw<Record<string, { hash: string; values: string }>>(
+    {},
+  );
   let adding = $state<"agent" | "machine" | null>(null);
   let target = $state<AgentTarget>({
     tag: "",
@@ -53,7 +60,9 @@
     const baseline = saved;
     if (!baseline) return [];
     return (agents ? [agents, ...profiles] : profiles).filter(
-      (source) => JSON.stringify(source) !== baseline[source.file],
+      (source) =>
+        source.file in attempts ||
+        JSON.stringify(source) !== baseline[source.file],
     );
   });
   const dirty = $derived(unsaved.length > 0);
@@ -98,6 +107,7 @@
       agents = a;
       profiles = p;
       saved = next;
+      attempts = {};
       return true;
     } catch (e) {
       if (!disposed && request === loadRequest) onerror(e);
@@ -123,7 +133,11 @@
     busy = true;
     try {
       const pending = unsaved;
-      for (const source of pending) await write(source);
+      for (const source of pending) {
+        await reconcile(source);
+        if (JSON.stringify(source) !== saved?.[source.file])
+          await write(source);
+      }
       await load();
     } finally {
       busy = false;
@@ -131,15 +145,41 @@
   }
   // Every file is its own backend write, so a later file can still fail after
   // this one is on disk. Re-read it straight away: the retry then sends only
-  // the files that were not written, each against its current hash. If the
-  // reply or this read fails after the write landed, the retry resends the
-  // file against its old hash, which the backend accepts as already saved.
+  // the files that were not written, each against its current hash. Until
+  // that read succeeds, the save is an attempt whose outcome is unknown.
   async function write(source: StructuredSource) {
+    attempts = {
+      ...attempts,
+      [source.file]: {
+        hash: source.hash,
+        values: JSON.stringify(source.values),
+      },
+    };
     onupdate(await api.saveSource(source));
     const fresh = await api.source(source.file);
     if (fresh.file === agents?.file) agents = fresh;
     else profiles = profiles.map((p) => (p.file === fresh.file ? fresh : p));
     saved = { ...saved, [fresh.file]: JSON.stringify(fresh) };
+    settle(fresh.file);
+  }
+  // If the file holds what an unknown save sent, that save landed: adopt the
+  // file as the baseline and base further edits on its hash. If it still
+  // holds the old content, nothing landed. Anything else is left to the
+  // backend to report as a conflict.
+  async function reconcile(source: StructuredSource) {
+    const attempt = attempts[source.file];
+    if (!attempt) return;
+    const fresh = await api.source(source.file);
+    if (sameData(fresh.values, JSON.parse(attempt.values))) {
+      saved = { ...saved, [fresh.file]: JSON.stringify(fresh) };
+      source.hash = fresh.hash;
+    } else if (fresh.hash !== attempt.hash) return;
+    settle(fresh.file);
+  }
+  function settle(file: string) {
+    attempts = Object.fromEntries(
+      Object.entries(attempts).filter(([pending]) => pending !== file),
+    );
   }
   function preset(p: Preset) {
     target = structuredClone(p.target);

@@ -3,6 +3,7 @@
   import { onMount, untrack } from "svelte";
   import {
     api,
+    sameData,
     type Snapshot,
     type LocalSettings,
     type SecretReference,
@@ -31,6 +32,11 @@
   // keeps its own saved baseline.
   let savedConfig = $state("");
   let configHash = $state("");
+  // A configuration save whose outcome is unknown: the hash it replaced and
+  // the candidate sent, serialized. The file may hold it although the
+  // baseline does not, so the form stays unsaved until the next save
+  // reconciles it.
+  let attempt = $state.raw<{ hash: string; settings: string } | null>(null);
   let login = $state(false);
   let savedLogin = $state(false);
   let message = $state("");
@@ -70,7 +76,8 @@
     }),
   );
   const dirty = $derived(
-    !!savedConfig && (config !== savedConfig || login !== savedLogin),
+    !!savedConfig &&
+      (attempt !== null || config !== savedConfig || login !== savedLogin),
   );
   $effect(() => onunsaved?.(dirty));
   $effect(() => ondirty(dirty || busy));
@@ -146,21 +153,43 @@
       return false;
     }
   }
-  function applyConfig(candidate: LocalConfig) {
-    settings = candidate.settings;
-    configHash = candidate.hash;
+  // The form fields that edit `settings`, in the order `config` serializes.
+  function formOf(settings: LocalSettings) {
     const alert = settings.alert;
-    alertKind =
-      alert?.kind ?? (settings.alert_command.length ? "custom" : "none");
-    token =
-      alert && alert.kind !== "system" && alert.token
-        ? alert.token
-        : { ...defaultSecret };
-    user = alert?.kind === "pushover" ? alert.user : { ...defaultSecret };
-    topic = alert?.kind === "ntfy" ? alert.url : "";
-    authenticated = alert?.kind === "ntfy" && !!alert.token;
-    command = [...settings.alert_command];
-    savedConfig = config;
+    return {
+      settings,
+      alertKind:
+        alert?.kind ?? (settings.alert_command.length ? "custom" : "none"),
+      token:
+        alert && alert.kind !== "system" && alert.token
+          ? alert.token
+          : { ...defaultSecret },
+      user: alert?.kind === "pushover" ? alert.user : { ...defaultSecret },
+      topic: alert?.kind === "ntfy" ? alert.url : "",
+      authenticated: alert?.kind === "ntfy" && !!alert.token,
+      command: [...settings.alert_command],
+    };
+  }
+  function applyConfig(candidate: LocalConfig) {
+    const form = formOf(candidate.settings);
+    ({ settings, alertKind, token, user, topic, authenticated, command } =
+      form);
+    configHash = candidate.hash;
+    savedConfig = JSON.stringify(form);
+    attempt = null;
+  }
+  // If the file holds what an unknown save sent, that save landed: adopt it
+  // as the baseline and base further edits on its hash, leaving the form as
+  // edited. If it still holds the old content, nothing landed. Anything else
+  // is left to the backend to report as a conflict.
+  async function reconcile() {
+    if (!attempt) return;
+    const fresh = await readConfig();
+    if (sameData(fresh.settings, JSON.parse(attempt.settings))) {
+      configHash = fresh.hash;
+      savedConfig = JSON.stringify(formOf(fresh.settings));
+    } else if (fresh.hash !== attempt.hash) return;
+    attempt = null;
   }
   function readConfig() {
     return api.command<LocalConfig>("read_local_settings");
@@ -172,16 +201,22 @@
     if (!settings) return;
     busy = true;
     try {
+      await reconcile();
       if (config !== savedConfig) {
         settings.alert =
           alertKind === "pushover"
             ? { kind: "pushover", token, user }
             : alertKind === "ntfy"
-              ? { kind: "ntfy", url: topic, ...(authenticated ? { token } : {}) }
+              ? {
+                  kind: "ntfy",
+                  url: topic,
+                  ...(authenticated ? { token } : {}),
+                }
               : alertKind === "system"
                 ? { kind: "system" }
                 : null;
         settings.alert_command = alertKind === "custom" ? command : [];
+        attempt = { hash: configHash, settings: JSON.stringify(settings) };
         onupdate(
           await api.command<Snapshot>("save_local_settings", {
             candidate: settings,
@@ -190,8 +225,8 @@
         );
         // The login item can still fail after this. Take the written
         // configuration as the baseline, so editing it again before the
-        // retry uses its new hash. If this read fails, the retry resends it
-        // against the old hash, which the backend accepts as already saved.
+        // retry uses its new hash. Until this read succeeds, the save is an
+        // attempt whose outcome is unknown.
         applyConfig(await readConfig());
       }
       if (runtimeOS !== "macos" && login !== savedLogin) {

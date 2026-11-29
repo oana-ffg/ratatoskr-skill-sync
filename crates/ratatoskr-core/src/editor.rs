@@ -116,18 +116,17 @@ pub fn save_structured_source(
     values: toml::Table,
 ) -> Result<()> {
     let current = crate::read_source_file(settings, file)?;
-    let edited = toml::from_str::<toml::Table>(&current.text)
-        .map_err(anyhow::Error::from)
-        .and_then(|before| edit_toml_values(&current.text, &before, &values));
+    let before: toml::Table = toml::from_str(&current.text)?;
+    let text = edit_toml_values(&current.text, &before, &values)?;
     // A save can land and still be reported as failed (e.g. a failed refresh
     // afterwards), so its retry carries the hash it replaced. Accept it without
-    // writing when the file already holds exactly these values; any other
-    // difference is a real conflict.
-    if edited.as_ref().is_ok_and(|text| *text == current.text) {
-        return Ok(());
+    // writing when the file already holds exactly these values, provided a
+    // write would pass the same checks; any other difference is a conflict.
+    if text == current.text {
+        return crate::content::validate_source_file(settings, file, &text);
     }
     ensure!(current.hash == hash, "Source changed; reload before saving");
-    crate::write_source_file(settings, file, &edited?, hash)
+    crate::write_source_file(settings, file, &text, hash)
 }
 
 fn edit_toml_values(source: &str, before: &toml::Table, after: &toml::Table) -> Result<String> {
@@ -183,16 +182,14 @@ pub fn save_local_configuration(
 ) -> Result<()> {
     no_symlinks(path)?;
     let text = fs::read_to_string(path)?;
-    let edited = edit_local_configuration(&text, candidate);
-    // Accept a retry of a save that already landed; see save_structured_source.
-    if edited.as_ref().is_ok_and(|(_, edited)| *edited == text) {
-        return Ok(());
-    }
+    let (current, edited) = edit_local_configuration(&text, candidate)?;
+    // Accept a retry of a save that already landed without writing, after the
+    // same checks; see save_structured_source.
+    let unchanged = edited == text;
     ensure!(
-        crate::content::hash(text.as_bytes()) == expected_hash,
+        unchanged || crate::content::hash(text.as_bytes()) == expected_hash,
         "Local configuration changed; reload before saving"
     );
-    let (current, edited) = edited?;
     ensure!(
         candidate.source == current.source
             && candidate.machine == current.machine
@@ -201,7 +198,10 @@ pub fn save_local_configuration(
         "Use workspace/project actions to change locations"
     );
     candidate.validate()?;
-    atomic_write(path, edited.as_bytes())
+    if !unchanged {
+        atomic_write(path, edited.as_bytes())?;
+    }
+    Ok(())
 }
 /// The parsed current settings and `text` patched to hold `candidate`.
 fn edit_local_configuration(text: &str, candidate: &Settings) -> Result<(Settings, String)> {

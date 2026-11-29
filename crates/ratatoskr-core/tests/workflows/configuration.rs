@@ -139,6 +139,39 @@ fn structured_and_local_settings_keep_comments_accept_retries_and_refuse_conflic
 }
 
 #[test]
+fn unchanged_saves_still_pass_the_checks_a_write_makes() {
+    let f = Fixture::new();
+    // An empty table leaves an empty instructions file unchanged, but only
+    // save_global_instructions may write that file.
+    let instructions = f.settings.source.join("global/AGENTS.md");
+    fs::create_dir_all(instructions.parent().unwrap()).unwrap();
+    fs::write(&instructions, "").unwrap();
+    let doc = ratatoskr_core::structured_source(&f.settings, "global/AGENTS.md").unwrap();
+    let error = ratatoskr_core::save_structured_source(
+        &f.settings,
+        "global/AGENTS.md",
+        &doc.hash,
+        toml::Table::new(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("save_global_instructions"));
+    assert_eq!(fs::read_to_string(&instructions).unwrap(), "");
+
+    // Settings that already match the file are still validated.
+    let config = f.root.join("config.toml");
+    save(&config, &f.settings).unwrap();
+    let local = ratatoskr_core::local_configuration(&config).unwrap();
+    let invalid = fs::read_to_string(&config)
+        .unwrap()
+        .replace("00:00", "25:00");
+    fs::write(&config, &invalid).unwrap();
+    let candidate: ratatoskr_core::Settings = toml::from_str(&invalid).unwrap();
+    assert!(candidate.validate().is_err());
+    assert!(ratatoskr_core::save_local_configuration(&config, &candidate, &local.hash).is_err());
+    assert_eq!(fs::read_to_string(&config).unwrap(), invalid);
+}
+
+#[test]
 fn legacy_alert_settings_save_as_references_without_duplicate_keys() {
     let f = Fixture::new();
     let config = f.root.join("config.toml");

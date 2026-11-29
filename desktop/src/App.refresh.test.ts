@@ -687,22 +687,51 @@ test("Agents save whose read-back fails after a write retries without losing the
   expect(home).toHaveValue("/new-home");
   expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
 
-  // The retry resends harnesses.toml against its old hash. The backend accepts
-  // it as already saved, so the profile is written instead of a conflict.
+  // Editing the written file again before the retry bases the edit on what
+  // landed, so it is written against the new hash instead of conflicting.
+  const landedHash = disk.get("harnesses.toml")!.hash;
+  await fireEvent.input(skillsFolder, { target: { value: "shared-skills" } });
   await fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
   expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.queryByRole("button", { name: "Discard & reload" })).toBeNull();
   expect(writes.slice(1)).toEqual([
-    { file: "harnesses.toml", hash: harnessesHash },
+    { file: "harnesses.toml", hash: landedHash },
     { file: "machines/brunnr.toml", hash: brunnrHash },
   ]);
   expect(disk.get("harnesses.toml")!.values.claude).toMatchObject({
-    skills_dir: "agent-skills",
+    skills_dir: "shared-skills",
   });
   expect(disk.get("machines/brunnr.toml")!.values.home).toBe("/new-home");
-  expect(skillsFolder).toHaveValue("agent-skills");
+  expect(skillsFolder).toHaveValue("shared-skills");
   expect(home).toHaveValue("/new-home");
+});
+
+test("Agents edit reverted after an unconfirmed save stays unsaved and is written back", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.failReadAfterWrite = "harnesses.toml";
+  const { skillsFolder } = await openAgents();
+  const original = (skillsFolder as HTMLInputElement).value;
+
+  await fireEvent.input(skillsFolder, { target: { value: "agent-skills" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read harnesses.toml",
+  );
+  const landedHash = disk.get("harnesses.toml")!.hash;
+
+  // The form matches the old baseline again, but the file holds the edit.
+  await fireEvent.input(skillsFolder, { target: { value: original } });
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(writes.slice(1)).toEqual([
+    { file: "harnesses.toml", hash: landedHash },
+  ]);
+  expect(disk.get("harnesses.toml")!.values.claude).toMatchObject({
+    skills_dir: original,
+  });
 });
 
 // The local configuration as the backend stores it; see mockStructuredSources.
@@ -823,17 +852,50 @@ test("Settings save whose read-back fails after the write still saves the login 
   expect(loginBox).toBeChecked();
   expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
 
-  // The retry resends the configuration against its old hash. The backend
-  // accepts it as already saved, so the login item is set instead of a conflict.
+  // Editing the configuration again before the retry bases the edit on what
+  // landed, so it is written against the new hash instead of conflicting, and
+  // the login item is set.
+  await fireEvent.input(screen.getByLabelText(/Nightly time/), {
+    target: { value: "04:30" },
+  });
   await fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
   expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.queryByRole("button", { name: "Discard & reload" })).toBeNull();
-  expect(backend.expectedHashes).toEqual(["config-v1", "config-v1"]);
-  expect(backend.local().hash).toBe("config-v2");
+  expect(backend.expectedHashes).toEqual(["config-v1", "config-v2"]);
+  expect(backend.local()).toMatchObject({
+    hash: "config-v3",
+    settings: { updates: { automatic: false, time: "04:30" } },
+  });
   expect(backend.login()).toBe(true);
   expect(autoCheck).not.toBeChecked();
   expect(loginBox).toBeChecked();
+});
+
+test("Settings edit reverted after an unconfirmed save stays unsaved and is written back", async () => {
+  const backend = mockLocalSettings();
+  backend.faults.readAfterWrite = true;
+  const { autoCheck } = await openSettings();
+
+  await fireEvent.click(autoCheck);
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read the local configuration",
+  );
+  expect(backend.local().settings.updates.automatic).toBe(false);
+
+  // The form matches the old baseline again, but the file holds the edit.
+  await fireEvent.click(autoCheck);
+  expect(autoCheck).toBeChecked();
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(backend.expectedHashes).toEqual(["config-v1", "config-v2"]);
+  expect(backend.local()).toMatchObject({
+    hash: "config-v3",
+    settings: { updates: { automatic: true } },
+  });
 });
 
 test("in-flight clean reload never overwrites an edit started before IPC returns", async () => {
