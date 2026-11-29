@@ -320,6 +320,12 @@ export const api = {
     }),
   source: (file: string) =>
     invoke<StructuredSource>("read_structured_source", { file }),
+  reconcileSource: (file: string, hash: string, values: Table) =>
+    invoke<StructuredSource>("reconcile_structured_source", {
+      file,
+      hash,
+      values,
+    }),
   saveSource: (source: StructuredSource) =>
     command<Snapshot>(
       "save_structured_source",

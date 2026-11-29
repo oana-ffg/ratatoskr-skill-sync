@@ -25,9 +25,21 @@
   let runtimeOS = $state("");
   let trayMode = $state(false);
   let updates = $state<Snapshot["updates"] | null>(null);
+  type LocalConfig = { settings: LocalSettings; hash: string };
   let settings = $state<LocalSettings | null>(null);
-  let original = $state("");
+  // The local configuration and the login item are separate writes, so each
+  // keeps its own saved baseline.
+  let savedConfig = $state("");
   let configHash = $state("");
+  // A configuration save whose outcome is unknown: the hash it replaced, the
+  // candidate sent and the form it was sent from, serialized. The file may
+  // hold it although the baseline does not, so the form stays unsaved until
+  // the next save reconciles it.
+  let attempt = $state.raw<{
+    hash: string;
+    candidate: string;
+    form: string;
+  } | null>(null);
   let login = $state(false);
   let savedLogin = $state(false);
   let message = $state("");
@@ -55,10 +67,9 @@
   let disposed = false;
   let loadRequest = 0;
   let lastSync: number | null = null;
-  const serialized = $derived(
+  const config = $derived(
     JSON.stringify({
       settings,
-      login,
       alertKind,
       token,
       user,
@@ -67,7 +78,10 @@
       command,
     }),
   );
-  const dirty = $derived(!!original && serialized !== original);
+  const dirty = $derived(
+    !!savedConfig &&
+      (attempt !== null || config !== savedConfig || login !== savedLogin),
+  );
   $effect(() => onunsaved?.(dirty));
   $effect(() => ondirty(dirty || busy));
   onMount(() => {
@@ -103,9 +117,7 @@
         return true;
       }
       const [candidate, enabled, profile] = await Promise.all([
-        api.command<{ settings: LocalSettings; hash: string }>(
-          "read_local_settings",
-        ),
+        readConfig(),
         nextOS === "macos"
           ? Promise.resolve(false)
           : api.command<boolean>("login_enabled"),
@@ -125,8 +137,6 @@
         return true;
       runtimeOS = nextOS;
       updates = nextUpdates;
-      settings = candidate.settings;
-      configHash = candidate.hash;
       profileHash = profile.hash;
       login = enabled;
       savedLogin = login;
@@ -139,32 +149,57 @@
           : profile.values.os === "windows"
             ? { kind: "windows-credential", target: "" }
             : { kind: "environment", variable: "" };
-      const alert = settings.alert;
-      alertKind =
-        alert?.kind ?? (settings.alert_command.length ? "custom" : "none");
-      token =
-        alert && alert.kind !== "system" && alert.token
-          ? alert.token
-          : { ...defaultSecret };
-      user = alert?.kind === "pushover" ? alert.user : { ...defaultSecret };
-      topic = alert?.kind === "ntfy" ? alert.url : "";
-      authenticated = alert?.kind === "ntfy" && !!alert.token;
-      command = [...settings.alert_command];
-      original = JSON.stringify({
-        settings,
-        login,
-        alertKind,
-        token,
-        user,
-        topic,
-        authenticated,
-        command,
-      });
+      applyConfig(candidate);
       return true;
     } catch (e) {
       if (!disposed && request === loadRequest) onerror(e);
       return false;
     }
+  }
+  // The form fields that edit `settings`, in the order `config` serializes.
+  function formOf(settings: LocalSettings) {
+    const alert = settings.alert;
+    return {
+      settings,
+      alertKind:
+        alert?.kind ?? (settings.alert_command.length ? "custom" : "none"),
+      token:
+        alert && alert.kind !== "system" && alert.token
+          ? alert.token
+          : { ...defaultSecret },
+      user: alert?.kind === "pushover" ? alert.user : { ...defaultSecret },
+      topic: alert?.kind === "ntfy" ? alert.url : "",
+      authenticated: alert?.kind === "ntfy" && !!alert.token,
+      command: [...settings.alert_command],
+    };
+  }
+  function applyConfig(candidate: LocalConfig) {
+    const form = formOf(candidate.settings);
+    ({ settings, alertKind, token, user, topic, authenticated, command } =
+      form);
+    configHash = candidate.hash;
+    savedConfig = JSON.stringify(form);
+    attempt = null;
+  }
+  // The backend compares an unknown save with the file: it returns the file
+  // if the save landed or nothing did, which becomes the baseline that
+  // further edits are based on, and reports a conflict if anyone else changed
+  // it since.
+  async function reconcile() {
+    if (!attempt) return;
+    const fresh = await api.command<LocalConfig>("reconcile_local_settings", {
+      candidate: JSON.parse(attempt.candidate),
+      expectedHash: attempt.hash,
+    });
+    // It landed and the form still holds what it sent: nothing is left to do.
+    if (fresh.hash !== attempt.hash && config === attempt.form)
+      return applyConfig(fresh);
+    configHash = fresh.hash;
+    savedConfig = JSON.stringify(formOf(fresh.settings));
+    attempt = null;
+  }
+  function readConfig() {
+    return api.command<LocalConfig>("read_local_settings");
   }
   export async function discard(): Promise<boolean> {
     return load();
@@ -173,25 +208,49 @@
     if (!settings) return;
     busy = true;
     try {
-      settings.alert =
-        alertKind === "pushover"
-          ? { kind: "pushover", token, user }
-          : alertKind === "ntfy"
-            ? { kind: "ntfy", url: topic, ...(authenticated ? { token } : {}) }
-            : alertKind === "system"
-              ? { kind: "system" }
-              : null;
-      settings.alert_command = alertKind === "custom" ? command : [];
-      onupdate(
-        await api.command<Snapshot>("save_local_settings", {
-          candidate: settings,
-          expectedHash: configHash,
-        }),
-      );
-      if (runtimeOS !== "macos" && login !== savedLogin)
+      await reconcile();
+      if (config !== savedConfig) {
+        const alert: LocalSettings["alert"] =
+          alertKind === "pushover"
+            ? { kind: "pushover", token, user }
+            : alertKind === "ntfy"
+              ? {
+                  kind: "ntfy",
+                  url: topic,
+                  ...(authenticated ? { token } : {}),
+                }
+              : alertKind === "system"
+                ? { kind: "system" }
+                : null;
+        // Built apart from the form, which keeps its fields as edited.
+        const candidate = $state.snapshot({
+          ...settings,
+          alert,
+          alert_command: alertKind === "custom" ? command : [],
+        });
+        attempt = {
+          hash: configHash,
+          candidate: JSON.stringify(candidate),
+          form: config,
+        };
+        onupdate(
+          await api.command<Snapshot>("save_local_settings", {
+            candidate,
+            expectedHash: configHash,
+          }),
+        );
+        // The login item can still fail after this. Take the written
+        // configuration as the baseline, so editing it again before the
+        // retry uses its new hash. Until this read succeeds, the save is an
+        // attempt whose outcome is unknown.
+        applyConfig(await readConfig());
+      }
+      if (runtimeOS !== "macos" && login !== savedLogin) {
         login = await api.command<boolean>("set_login_enabled", {
           enabled: login,
         });
+        savedLogin = login;
+      }
       await load();
     } finally {
       busy = false;
@@ -285,7 +344,6 @@
         if (status && !dirty) {
           login = status.login_enabled;
           savedLogin = login;
-          original = serialized;
         }
       }}
     />

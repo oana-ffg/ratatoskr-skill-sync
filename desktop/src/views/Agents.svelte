@@ -31,7 +31,16 @@
   } = $props();
   let agents = $state<StructuredSource | null>(null);
   let profiles = $state<StructuredSource[]>([]);
-  let originals = $state("");
+  // What each file the form edits holds on disk, as serialized when last read.
+  // A newly added machine profile has no entry until it is first written.
+  let saved = $state.raw<Record<string, string> | null>(null);
+  // Saves whose outcome is unknown, by file: the hash they replaced and the
+  // values sent, serialized. Such a file may hold them on disk although its
+  // baseline does not, so it stays unsaved until a save has reconciled it
+  // and read the workspace, or a discard has read the workspace and files.
+  let attempts = $state.raw<Record<string, { hash: string; values: string }>>(
+    {},
+  );
   let adding = $state<"agent" | "machine" | null>(null);
   let target = $state<AgentTarget>({
     tag: "",
@@ -47,8 +56,16 @@
   let disposed = false;
   let loadRequest = 0;
   let lastSync: number | null = null;
-  const serialized = $derived(JSON.stringify([agents, profiles]));
-  const dirty = $derived(!!originals && serialized !== originals);
+  const unsaved = $derived.by(() => {
+    const baseline = saved;
+    if (!baseline) return [];
+    return (agents ? [agents, ...profiles] : profiles).filter(
+      (source) =>
+        source.file in attempts ||
+        JSON.stringify(source) !== baseline[source.file],
+    );
+  });
+  const dirty = $derived(unsaved.length > 0);
   $effect(() => onunsaved?.(dirty));
   $effect(() => ondirty(dirty || adding !== null || busy));
   onMount(() => {
@@ -66,7 +83,7 @@
     if (token === lastSync) return;
     lastSync = token;
     if (
-      !untrack(() => originals) ||
+      !untrack(() => saved) ||
       untrack(() => dirty || busy || adding !== null)
     )
       return;
@@ -83,40 +100,112 @@
       );
       if (disposed || request !== loadRequest) return false;
       if (background && (dirty || busy || adding !== null)) return false;
-      const nextOriginals = JSON.stringify([a, p]);
-      if (background && nextOriginals === originals) return true;
+      const next = Object.fromEntries(
+        [a, ...p].map((source) => [source.file, JSON.stringify(source)]),
+      );
+      if (background && sameFiles(next, saved)) return true;
       agents = a;
       profiles = p;
-      originals = nextOriginals;
+      saved = next;
+      attempts = {};
       return true;
     } catch (e) {
       if (!disposed && request === loadRequest) onerror(e);
       return false;
     }
   }
+  function sameFiles(
+    next: Record<string, string>,
+    current: Record<string, string> | null,
+  ) {
+    const files = Object.keys(next);
+    return (
+      !!current &&
+      files.length === Object.keys(current).length &&
+      files.every((file) => next[file] === current[file])
+    );
+  }
   export async function discard(): Promise<boolean> {
     adding = null;
+    await refreshUnconfirmed();
     return load();
   }
   export async function save() {
     busy = true;
     try {
-      if (
-        agents &&
-        JSON.stringify(agents) !== JSON.stringify(JSON.parse(originals)[0])
-      )
-        onupdate(await api.saveSource(agents));
-      for (const profile of profiles) {
-        const old = (JSON.parse(originals)[1] as StructuredSource[]).find(
-          (p) => p.file === profile.file,
-        );
-        if (JSON.stringify(profile) !== JSON.stringify(old))
-          onupdate(await api.saveSource(profile));
-      }
+      // Settle every unconfirmed save before writing anything, so a conflict
+      // is reported while no other file has been written. The saves stay
+      // unconfirmed until the workspace is read too, so a failed read leaves
+      // them to the next retry.
+      const pending: StructuredSource[] = [];
+      for (const source of unsaved) pending.push(await reconcile(source));
+      await refreshUnconfirmed();
+      attempts = {};
+      for (const source of pending)
+        if (JSON.stringify(source) !== saved?.[source.file])
+          await write(source);
       await load();
     } finally {
       busy = false;
     }
+  }
+  // Every file is its own backend write, so a later file can still fail after
+  // this one is on disk. Re-read it straight away: the retry then sends only
+  // the files that were not written, each against its current hash. Until
+  // that read succeeds, the save is an attempt whose outcome is unknown.
+  async function write(source: StructuredSource) {
+    attempts = {
+      ...attempts,
+      [source.file]: {
+        hash: source.hash,
+        values: JSON.stringify(source.values),
+      },
+    };
+    onupdate(await api.saveSource(source));
+    adopt(await api.source(source.file));
+    settle(source.file);
+  }
+  // An unconfirmed save may have created a file the workspace does not list
+  // yet, and load() reads the profiles the workspace lists. Reads the
+  // workspace only while such a save is unconfirmed.
+  async function refreshUnconfirmed() {
+    if (Object.keys(attempts).length === 0) return;
+    const w = await api.workspace();
+    if (w) onupdate(w);
+  }
+  // The backend compares an unknown save with the file: it returns the file
+  // if the save landed or nothing did, which becomes the baseline that
+  // further edits are based on, and reports a conflict if anyone else changed
+  // it since. Returns the source to save from here.
+  async function reconcile(source: StructuredSource) {
+    const attempt = attempts[source.file];
+    if (!attempt) return source;
+    const fresh = await api.reconcileSource(
+      source.file,
+      attempt.hash,
+      JSON.parse(attempt.values),
+    );
+    // It landed and the form still holds what it sent: nothing is left to do.
+    if (
+      fresh.hash !== attempt.hash &&
+      JSON.stringify(source.values) === attempt.values
+    )
+      return adopt(fresh);
+    saved = { ...saved, [fresh.file]: JSON.stringify(fresh) };
+    source.hash = fresh.hash;
+    return source;
+  }
+  // Shows `fresh` as read from disk and takes it as its file's baseline.
+  function adopt(fresh: StructuredSource) {
+    if (fresh.file === agents?.file) agents = fresh;
+    else profiles = profiles.map((p) => (p.file === fresh.file ? fresh : p));
+    saved = { ...saved, [fresh.file]: JSON.stringify(fresh) };
+    return fresh;
+  }
+  function settle(file: string) {
+    attempts = Object.fromEntries(
+      Object.entries(attempts).filter(([pending]) => pending !== file),
+    );
   }
   function preset(p: Preset) {
     target = structuredClone(p.target);
@@ -148,6 +237,12 @@
     try {
       const file = `machines/${newMachine}.toml`;
       const source = await api.source(file);
+      // The workspace may not list a profile yet that is already on disk.
+      if (
+        profiles.some((p) => p.file === file) ||
+        Object.keys(source.values).length > 0
+      )
+        throw new Error(`A profile named ${newMachine} already exists`);
       source.values = {
         os: "macos",
         mode: "staging",

@@ -236,6 +236,18 @@ pub(crate) async fn read_structured_source(file: String) -> Reply<core::Structur
     .await
 }
 #[tauri::command]
+pub(crate) async fn reconcile_structured_source(
+    file: String,
+    hash: String,
+    values: toml::Table,
+) -> Reply<core::StructuredSource> {
+    off_main_thread(move || {
+        core::reconcile_structured_source(&settings()?, &file, &hash, &values)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+#[tauri::command]
 pub(crate) async fn save_structured_source(
     on_progress: Channel<String>,
     file: String,
@@ -357,6 +369,17 @@ pub(crate) async fn choose_resource(app: tauri::AppHandle) -> Reply<Option<Strin
 pub(crate) async fn read_local_settings() -> Reply<core::LocalConfiguration> {
     off_main_thread(move || core::local_configuration(&config()?).map_err(|e| format!("{e:#}")))
         .await
+}
+#[tauri::command]
+pub(crate) async fn reconcile_local_settings(
+    candidate: Settings,
+    expected_hash: String,
+) -> Reply<core::LocalConfiguration> {
+    off_main_thread(move || {
+        core::reconcile_local_configuration(&config()?, &candidate, &expected_hash)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
 }
 #[tauri::command]
 pub(crate) async fn save_local_settings(

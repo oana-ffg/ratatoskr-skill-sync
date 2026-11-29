@@ -122,6 +122,26 @@ pub fn save_structured_source(
     crate::write_source_file(settings, file, &text, hash)
 }
 
+/// Reads `file` after a save of `values` over the content `hash` identifies
+/// ended without confirming whether it landed (e.g. a failed refresh after
+/// the write). The file must hold that content (it did not land) or exactly
+/// `values` (it did); anything else means it changed since, a conflict. The
+/// comparison is made here on the parsed TOML, not on the JSON the editor
+/// holds, which cannot represent every TOML value exactly.
+pub fn reconcile_structured_source(
+    settings: &Settings,
+    file: &str,
+    hash: &str,
+    values: &toml::Table,
+) -> Result<StructuredSource> {
+    let source = structured_source(settings, file)?;
+    ensure!(
+        source.hash == hash || source.values == *values,
+        "Source changed; reload before saving"
+    );
+    Ok(source)
+}
+
 fn edit_toml_values(source: &str, before: &toml::Table, after: &toml::Table) -> Result<String> {
     fn diff(
         text: &mut String,
@@ -158,9 +178,16 @@ pub struct LocalConfiguration {
 }
 pub fn local_configuration(path: &Path) -> Result<LocalConfiguration> {
     no_symlinks(path)?;
+    parse_local_configuration(&fs::read_to_string(path)?)
+}
+/// Parse and hash the same bytes, so an external edit cannot pair these
+/// settings with a newer hash.
+fn parse_local_configuration(text: &str) -> Result<LocalConfiguration> {
+    let settings: Settings = toml::from_str(text)?;
+    settings.validate()?;
     Ok(LocalConfiguration {
-        settings: crate::load(path)?,
-        hash: crate::content::hash(&fs::read(path)?),
+        settings,
+        hash: crate::content::hash(text.as_bytes()),
     })
 }
 pub fn save_local_configuration(
@@ -174,7 +201,7 @@ pub fn save_local_configuration(
         crate::content::hash(text.as_bytes()) == expected_hash,
         "Local configuration changed; reload before saving"
     );
-    let current: Settings = toml::from_str(&text)?;
+    let (current, edited) = edit_local_configuration(&text, candidate)?;
     ensure!(
         candidate.source == current.source
             && candidate.machine == current.machine
@@ -183,19 +210,42 @@ pub fn save_local_configuration(
         "Use workspace/project actions to change locations"
     );
     candidate.validate()?;
+    atomic_write(path, edited.as_bytes())
+}
+/// Reads the local configuration after a save of `candidate` over the content
+/// `expected_hash` identifies ended without confirming whether it landed; see
+/// reconcile_structured_source. Holding `candidate` means a save of it would
+/// leave the file unchanged, so settings the file omits as defaults match.
+pub fn reconcile_local_configuration(
+    path: &Path,
+    candidate: &Settings,
+    expected_hash: &str,
+) -> Result<LocalConfiguration> {
+    no_symlinks(path)?;
+    let text = fs::read_to_string(path)?;
+    let local = parse_local_configuration(&text)?;
+    ensure!(
+        local.hash == expected_hash || edit_local_configuration(&text, candidate)?.1 == text,
+        "Local configuration changed; reload before saving"
+    );
+    Ok(local)
+}
+/// The parsed current settings and `text` patched to hold `candidate`.
+fn edit_local_configuration(text: &str, candidate: &Settings) -> Result<(Settings, String)> {
+    let current: Settings = toml::from_str(text)?;
     let mut before = toml::Value::try_from(&current)?;
     // Compare the on-disk alert keys: deserialization upgrades v0.2.1 references.
     // Otherwise patching would leave token_env/user_env beside the new keys.
-    if let Some(alert) = toml::from_str::<toml::Table>(&text)?.get("alert") {
+    if let Some(alert) = toml::from_str::<toml::Table>(text)?.get("alert") {
         before["alert"] = alert.clone();
     }
     let after = toml::Value::try_from(candidate)?;
     let edited = edit_toml_values(
-        &text,
+        text,
         before.as_table().context("Invalid settings")?,
         after.as_table().context("Invalid settings")?,
     )?;
-    atomic_write(path, edited.as_bytes())
+    Ok((current, edited))
 }
 
 #[derive(Serialize)]

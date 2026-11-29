@@ -5,7 +5,13 @@ import { mockIPC, clearMocks } from "@tauri-apps/api/mocks";
 import { fixture, fixtureIPC, oracle } from "../tests/fixture";
 import App from "./App.svelte";
 import { emit } from "@tauri-apps/api/event";
-import type { Snapshot, ApplyReply, SourceDocument } from "./api";
+import type {
+  Snapshot,
+  ApplyReply,
+  SourceDocument,
+  StructuredSource,
+  Table,
+} from "./api";
 const native = vi.hoisted(() => ({
   close: new Set<(event: { preventDefault: () => void }) => void>(),
   visible: true,
@@ -495,9 +501,11 @@ test("failed reload during Discard & reload keeps the error visible and preserve
   );
   await start();
   await fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
-  const login = await screen.findByLabelText("Open Ratatoskr at login");
-  await fireEvent.click(login);
-  expect(login).toBeChecked();
+  const autoCheck = await screen.findByLabelText(
+    "Check for updates automatically",
+  );
+  await fireEvent.click(autoCheck);
+  expect(autoCheck).not.toBeChecked();
   await fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Local configuration changed; reload before saving",
@@ -509,7 +517,7 @@ test("failed reload during Discard & reload keeps the error visible and preserve
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Disk read failed during reload",
   );
-  expect(login).toBeChecked();
+  expect(autoCheck).not.toBeChecked();
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled(),
   );
@@ -549,6 +557,600 @@ test("clean Agents & machines auto-reloads on workspace refresh", async () => {
   hash = "profile-v2";
   await vi.advanceTimersByTimeAsync(60_000);
   await waitFor(() => expect(homeField).toHaveValue("/synced-home"));
+});
+
+// Data as the backend compares it: TOML tables have no key order.
+function canonical(value: unknown): string {
+  const sorted = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(sorted)
+      : value && typeof value === "object"
+        ? Object.fromEntries(
+            Object.keys(value)
+              .sort()
+              .map((key) => [
+                key,
+                sorted((value as Record<string, unknown>)[key]),
+              ]),
+          )
+        : value;
+  return JSON.stringify(sorted(value));
+}
+
+// Structured sources as the backend stores them: each save is checked against
+// the hash it replaces, and an unconfirmed save reconciles against the file.
+function mockStructuredSources() {
+  const disk = new Map<string, Omit<StructuredSource, "file">>();
+  const writes: { file: string; hash: string }[] = [];
+  const faults = {
+    reject: (_file: string): string | null => null,
+    // The next read of this file after it is written fails once.
+    failReadAfterWrite: null as string | null,
+    // Writing this file succeeds once, but the snapshot after it fails.
+    failSnapshotAfterWrite: null as string | null,
+  };
+  let failRead: string | null = null;
+  let version = 0;
+  mockIPC(
+    (cmd, args) => {
+      if (cmd === "read_workspace") return reads();
+      if (cmd === "read_structured_source") {
+        const file = (args as { file: string }).file;
+        if (file === failRead) {
+          failRead = null;
+          throw new Error(`Cannot read ${file}`);
+        }
+        if (!disk.has(file)) {
+          const { hash, values } = fixtureIPC(
+            cmd,
+            args as Record<string, unknown>,
+          ) as StructuredSource;
+          disk.set(file, { hash, values });
+        }
+        return structuredClone({ file, ...disk.get(file)! });
+      }
+      if (cmd === "save_structured_source") {
+        const source = args as unknown as StructuredSource;
+        writes.push({ file: source.file, hash: source.hash });
+        // IPC args arrive as Svelte state proxies, which structuredClone rejects.
+        const values = JSON.stringify(source.values);
+        const stored = disk.get(source.file);
+        if (source.hash !== stored?.hash)
+          throw new Error("Source changed; reload before saving");
+        const rejection = faults.reject(source.file);
+        if (rejection) throw new Error(rejection);
+        disk.set(source.file, {
+          hash: `${source.file}-v${++version}`,
+          values: JSON.parse(values),
+        });
+        if (!current.source_files.includes(source.file))
+          current = {
+            ...current,
+            source_files: [...current.source_files, source.file],
+          };
+        if (source.file === faults.failReadAfterWrite) {
+          faults.failReadAfterWrite = null;
+          failRead = source.file;
+        }
+        if (source.file === faults.failSnapshotAfterWrite) {
+          faults.failSnapshotAfterWrite = null;
+          throw new Error("Cannot read the workspace");
+        }
+        return current;
+      }
+      if (cmd === "reconcile_structured_source") {
+        const { file, hash, values } = args as unknown as StructuredSource;
+        const stored = disk.get(file)!;
+        if (
+          hash !== stored.hash &&
+          canonical(values) !== canonical(stored.values)
+        )
+          throw new Error("Source changed; reload before saving");
+        return structuredClone({ file, ...stored });
+      }
+      if (cmd === "startup_update" || cmd === "set_desktop_busy") return false;
+      return fixtureIPC(cmd, args as Record<string, unknown>);
+    },
+    { shouldMockEvents: true },
+  );
+  return { disk, writes, faults };
+}
+
+async function openAgents() {
+  await start();
+  await fireEvent.click(
+    screen.getByRole("button", { name: /Agents & machines/ }),
+  );
+  const home = (await screen.findAllByRole("textbox", { name: "Home" }))[0];
+  return { home, skillsFolder: screen.getAllByLabelText("Skills folder")[0] };
+}
+
+test("Agents save that fails partway keeps unwritten edits and retries only them", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.reject = (file) =>
+    file === "machines/brunnr.toml" ? "home must be an absolute path" : null;
+  const { home, skillsFolder } = await openAgents();
+  const harnessesHash = disk.get("harnesses.toml")!.hash;
+  const brunnrHash = disk.get("machines/brunnr.toml")!.hash;
+
+  // harnesses.toml is written first, then the brunnr profile is rejected.
+  await fireEvent.input(skillsFolder, { target: { value: "agent-skills" } });
+  await fireEvent.input(home, { target: { value: "relative-home" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "home must be an absolute path",
+  );
+  expect(screen.queryByRole("button", { name: "Discard & reload" })).toBeNull();
+  expect(writes).toEqual([
+    { file: "harnesses.toml", hash: harnessesHash },
+    { file: "machines/brunnr.toml", hash: brunnrHash },
+  ]);
+  expect(disk.get("harnesses.toml")!.values.claude).toMatchObject({
+    skills_dir: "agent-skills",
+  });
+  expect(skillsFolder).toHaveValue("agent-skills");
+  expect(home).toHaveValue("relative-home");
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  // Fixing the profile and saving again sends only the profile, unconflicted.
+  faults.reject = () => null;
+  await fireEvent.input(home, { target: { value: "/fixed-home" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(writes.slice(2)).toEqual([
+    { file: "machines/brunnr.toml", hash: brunnrHash },
+  ]);
+  expect(disk.get("machines/brunnr.toml")!.values.home).toBe("/fixed-home");
+  expect(home).toHaveValue("/fixed-home");
+  expect(skillsFolder).toHaveValue("agent-skills");
+});
+
+test("Agents save whose read-back fails after a write retries without losing the remaining edits", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.failReadAfterWrite = "harnesses.toml";
+  const { home, skillsFolder } = await openAgents();
+  const harnessesHash = disk.get("harnesses.toml")!.hash;
+  const brunnrHash = disk.get("machines/brunnr.toml")!.hash;
+
+  // harnesses.toml lands, but reading it back fails before the profile is sent.
+  await fireEvent.input(skillsFolder, { target: { value: "agent-skills" } });
+  await fireEvent.input(home, { target: { value: "/new-home" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read harnesses.toml",
+  );
+  expect(writes).toEqual([{ file: "harnesses.toml", hash: harnessesHash }]);
+  expect(skillsFolder).toHaveValue("agent-skills");
+  expect(home).toHaveValue("/new-home");
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  // Editing the written file again before the retry bases the edit on what
+  // landed, so it is written against the new hash instead of conflicting.
+  const landedHash = disk.get("harnesses.toml")!.hash;
+  await fireEvent.input(skillsFolder, { target: { value: "shared-skills" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Discard & reload" })).toBeNull();
+  expect(writes.slice(1)).toEqual([
+    { file: "harnesses.toml", hash: landedHash },
+    { file: "machines/brunnr.toml", hash: brunnrHash },
+  ]);
+  expect(disk.get("harnesses.toml")!.values.claude).toMatchObject({
+    skills_dir: "shared-skills",
+  });
+  expect(disk.get("machines/brunnr.toml")!.values.home).toBe("/new-home");
+  expect(skillsFolder).toHaveValue("shared-skills");
+  expect(home).toHaveValue("/new-home");
+});
+
+test("Agents edit reverted after an unconfirmed save stays unsaved and is written back", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.failReadAfterWrite = "harnesses.toml";
+  const { skillsFolder } = await openAgents();
+  const original = (skillsFolder as HTMLInputElement).value;
+
+  await fireEvent.input(skillsFolder, { target: { value: "agent-skills" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read harnesses.toml",
+  );
+  const landedHash = disk.get("harnesses.toml")!.hash;
+
+  // The form matches the old baseline again, but the file holds the edit.
+  await fireEvent.input(skillsFolder, { target: { value: original } });
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(writes.slice(1)).toEqual([
+    { file: "harnesses.toml", hash: landedHash },
+  ]);
+  expect(disk.get("harnesses.toml")!.values.claude).toMatchObject({
+    skills_dir: original,
+  });
+});
+
+test("Agents edit reverted after an unconfirmed save that was then changed elsewhere reports a conflict", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.failReadAfterWrite = "harnesses.toml";
+  const { skillsFolder } = await openAgents();
+  const original = (skillsFolder as HTMLInputElement).value;
+
+  await fireEvent.input(skillsFolder, { target: { value: "agent-skills" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read harnesses.toml",
+  );
+
+  // Someone else changes the file; the form is reverted to the old baseline.
+  const changed = structuredClone(disk.get("harnesses.toml")!);
+  (changed.values.claude as Table).skills_dir = "elsewhere";
+  disk.set("harnesses.toml", { ...changed, hash: "external" });
+  await fireEvent.input(skillsFolder, { target: { value: original } });
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Source changed; reload before saving",
+  );
+  expect(
+    screen.getByRole("button", { name: "Discard & reload" }),
+  ).toBeInTheDocument();
+  expect(writes).toHaveLength(1);
+  expect(disk.get("harnesses.toml")!.hash).toBe("external");
+  expect(skillsFolder).toHaveValue(original);
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+});
+
+test("Agents retry of a new profile whose snapshot failed after it was written keeps the profile", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.failSnapshotAfterWrite = "machines/eir.toml";
+  await openAgents();
+
+  await fireEvent.click(screen.getByRole("button", { name: "＋ Add machine" }));
+  await fireEvent.input(screen.getByLabelText("Machine identifier"), {
+    target: { value: "eir" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read the workspace",
+  );
+  expect(disk.has("machines/eir.toml")).toBe(true);
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  // The retry finds the profile on disk, so it writes nothing and keeps it.
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(writes.map((write) => write.file)).toEqual(["machines/eir.toml"]);
+  expect(screen.getByRole("heading", { name: /Eir$/ })).toBeInTheDocument();
+});
+
+// Adds the machine profile `eir` with a custom Home and saves it; the write
+// lands, but the workspace snapshot after it fails.
+async function saveNewProfileWithFailedSnapshot(
+  faults: ReturnType<typeof mockStructuredSources>["faults"],
+) {
+  faults.failSnapshotAfterWrite = "machines/eir.toml";
+  await openAgents();
+  await fireEvent.click(screen.getByRole("button", { name: "＋ Add machine" }));
+  await fireEvent.input(screen.getByLabelText("Machine identifier"), {
+    target: { value: "eir" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
+  const homes = screen.getAllByRole("textbox", { name: "Home" });
+  await fireEvent.input(homes[homes.length - 1], {
+    target: { value: "/eir-home" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read the workspace",
+  );
+}
+
+test("Agents retry of a new profile whose workspace read fails stays retryable", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  await saveNewProfileWithFailedSnapshot(faults);
+
+  // The retry reconciles the profile, but the workspace cannot be read.
+  reads.mockImplementationOnce(() => {
+    throw new Error("Workspace unavailable");
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Workspace unavailable",
+    ),
+  );
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(writes.map((write) => write.file)).toEqual(["machines/eir.toml"]);
+  expect(screen.getByRole("heading", { name: /Eir$/ })).toBeInTheDocument();
+  expect(disk.get("machines/eir.toml")!.values.home).toBe("/eir-home");
+});
+
+test("Agents discard after a new profile whose snapshot failed shows the profile from disk", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  await saveNewProfileWithFailedSnapshot(faults);
+
+  // A discard that cannot read the workspace keeps the unconfirmed save.
+  reads.mockImplementationOnce(() => {
+    throw new Error("Workspace unavailable");
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+  await waitFor(() =>
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Workspace unavailable",
+    ),
+  );
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  await fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("heading", { name: /Eir$/ })).toBeInTheDocument();
+  const homes = screen.getAllByRole("textbox", { name: "Home" });
+  expect(homes[homes.length - 1]).toHaveValue("/eir-home");
+
+  // Adding the profile again cannot replace it with defaults.
+  await fireEvent.click(screen.getByRole("button", { name: "＋ Add machine" }));
+  await fireEvent.input(screen.getByLabelText("Machine identifier"), {
+    target: { value: "eir" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
+  expect((await screen.findAllByRole("alert"))[0]).toHaveTextContent(
+    "A profile named eir already exists",
+  );
+  expect(writes.map((write) => write.file)).toEqual(["machines/eir.toml"]);
+  expect(disk.get("machines/eir.toml")!.values.home).toBe("/eir-home");
+});
+
+test("Agents retry reports a conflict on an unconfirmed save before writing other files", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.failReadAfterWrite = "machines/brunnr.toml";
+  const { home, skillsFolder } = await openAgents();
+  const harnesses = structuredClone(disk.get("harnesses.toml")!);
+
+  await fireEvent.input(home, { target: { value: "/new-home" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read machines/brunnr.toml",
+  );
+
+  // Someone else changes the profile; harnesses.toml is then edited here.
+  const changed = structuredClone(disk.get("machines/brunnr.toml")!);
+  changed.values.home = "/elsewhere";
+  disk.set("machines/brunnr.toml", { ...changed, hash: "external" });
+  await fireEvent.input(skillsFolder, { target: { value: "agent-skills" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Source changed; reload before saving",
+    ),
+  );
+  expect(writes.map((write) => write.file)).toEqual(["machines/brunnr.toml"]);
+  expect(disk.get("harnesses.toml")).toEqual(harnesses);
+  expect(skillsFolder).toHaveValue("agent-skills");
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+});
+
+// The local configuration as the backend stores it; see mockStructuredSources.
+// Like the backend, it omits an unset alert.
+function mockLocalSettings() {
+  let local = {
+    settings: structuredClone(fixture.local_settings),
+    hash: "config-v1",
+  };
+  const expectedHashes: string[] = [];
+  const faults = { login: false, readAfterWrite: false };
+  let failRead = false;
+  let login = false;
+  mockIPC(
+    (cmd, args) => {
+      if (cmd === "read_workspace") return reads();
+      if (cmd === "read_local_settings") {
+        if (failRead) {
+          failRead = false;
+          throw new Error("Cannot read the local configuration");
+        }
+        return structuredClone(local);
+      }
+      if (cmd === "save_local_settings") {
+        const { candidate, expectedHash } = args as {
+          candidate: typeof local.settings;
+          expectedHash: string;
+        };
+        expectedHashes.push(expectedHash);
+        if (expectedHash !== local.hash)
+          throw new Error("Local configuration changed; reload before saving");
+        local = {
+          settings: stored(candidate),
+          hash: `config-v${Number(local.hash.slice(8)) + 1}`,
+        };
+        failRead = faults.readAfterWrite;
+        faults.readAfterWrite = false;
+        return current;
+      }
+      if (cmd === "reconcile_local_settings") {
+        const { candidate, expectedHash } = args as {
+          candidate: typeof local.settings;
+          expectedHash: string;
+        };
+        if (
+          expectedHash !== local.hash &&
+          canonical(stored(candidate)) !== canonical(local.settings)
+        )
+          throw new Error("Local configuration changed; reload before saving");
+        return structuredClone(local);
+      }
+      if (cmd === "login_enabled") return login;
+      if (cmd === "set_login_enabled") {
+        if (faults.login) throw new Error("Could not register the login item");
+        login = (args as { enabled: boolean }).enabled;
+        return login;
+      }
+      if (cmd === "startup_update" || cmd === "set_desktop_busy") return false;
+      return fixtureIPC(cmd, args as Record<string, unknown>);
+    },
+    { shouldMockEvents: true },
+  );
+  function stored(candidate: typeof local.settings) {
+    const settings = structuredClone(candidate);
+    if (settings.alert === null) delete settings.alert;
+    return settings;
+  }
+  return {
+    local: () => local,
+    setLocal: (next: typeof local) => {
+      local = next;
+    },
+    login: () => login,
+    expectedHashes,
+    faults,
+  };
+}
+
+async function openSettings() {
+  await start();
+  await fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+  const autoCheck = await screen.findByLabelText(
+    "Check for updates automatically",
+  );
+  const loginBox = screen.getByLabelText("Open Ratatoskr at login");
+  expect(autoCheck).toBeChecked();
+  expect(loginBox).not.toBeChecked();
+  return { autoCheck, loginBox };
+}
+
+test("Settings save that fails on the login item retries without a false conflict", async () => {
+  const backend = mockLocalSettings();
+  backend.faults.login = true;
+  const { autoCheck, loginBox } = await openSettings();
+
+  // The configuration is written, then the login item fails.
+  await fireEvent.click(autoCheck);
+  await fireEvent.click(loginBox);
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Could not register the login item",
+  );
+  expect(backend.local().settings.updates.automatic).toBe(false);
+  expect(autoCheck).not.toBeChecked();
+  expect(loginBox).toBeChecked();
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  // Only the login item is still pending, so the retry leaves the
+  // configuration alone.
+  backend.faults.login = false;
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(backend.expectedHashes).toEqual(["config-v1"]);
+  expect(backend.login()).toBe(true);
+  expect(loginBox).toBeChecked();
+  expect(autoCheck).not.toBeChecked();
+});
+
+test("Settings save whose read-back fails after the write still saves the login item on retry", async () => {
+  const backend = mockLocalSettings();
+  backend.faults.readAfterWrite = true;
+  const { autoCheck, loginBox } = await openSettings();
+
+  await fireEvent.click(autoCheck);
+  await fireEvent.click(loginBox);
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read the local configuration",
+  );
+  expect(backend.local()).toMatchObject({
+    hash: "config-v2",
+    settings: { updates: { automatic: false } },
+  });
+  expect(backend.login()).toBe(false);
+  expect(autoCheck).not.toBeChecked();
+  expect(loginBox).toBeChecked();
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  // Editing the configuration again before the retry bases the edit on what
+  // landed, so it is written against the new hash instead of conflicting, and
+  // the login item is set.
+  await fireEvent.input(screen.getByLabelText(/Nightly time/), {
+    target: { value: "04:30" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Discard & reload" })).toBeNull();
+  expect(backend.expectedHashes).toEqual(["config-v1", "config-v2"]);
+  expect(backend.local()).toMatchObject({
+    hash: "config-v3",
+    settings: { updates: { automatic: false, time: "04:30" } },
+  });
+  expect(backend.login()).toBe(true);
+  expect(autoCheck).not.toBeChecked();
+  expect(loginBox).toBeChecked();
+});
+
+test("Settings edit reverted after an unconfirmed save stays unsaved and is written back", async () => {
+  const backend = mockLocalSettings();
+  backend.faults.readAfterWrite = true;
+  const { autoCheck } = await openSettings();
+
+  await fireEvent.click(autoCheck);
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read the local configuration",
+  );
+  expect(backend.local().settings.updates.automatic).toBe(false);
+
+  // The form matches the old baseline again, but the file holds the edit.
+  await fireEvent.click(autoCheck);
+  expect(autoCheck).toBeChecked();
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(backend.expectedHashes).toEqual(["config-v1", "config-v2"]);
+  expect(backend.local()).toMatchObject({
+    hash: "config-v3",
+    settings: { updates: { automatic: true } },
+  });
+});
+
+test("Settings edit reverted after an unconfirmed save that was then changed elsewhere reports a conflict", async () => {
+  const backend = mockLocalSettings();
+  backend.faults.readAfterWrite = true;
+  const { autoCheck } = await openSettings();
+
+  await fireEvent.click(autoCheck);
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read the local configuration",
+  );
+
+  // Someone else changes the file; the form is reverted to the old baseline.
+  const changed = structuredClone(backend.local());
+  changed.settings.updates.time = "05:45";
+  backend.setLocal({ ...changed, hash: "config-external" });
+  await fireEvent.click(autoCheck);
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Local configuration changed; reload before saving",
+  );
+  expect(
+    screen.getByRole("button", { name: "Discard & reload" }),
+  ).toBeInTheDocument();
+  expect(backend.expectedHashes).toEqual(["config-v1"]);
+  expect(backend.local().hash).toBe("config-external");
+  expect(autoCheck).toBeChecked();
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
 });
 
 test("in-flight clean reload never overwrites an edit started before IPC returns", async () => {
