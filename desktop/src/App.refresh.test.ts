@@ -500,9 +500,11 @@ test("failed reload during Discard & reload keeps the error visible and preserve
   );
   await start();
   await fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
-  const login = await screen.findByLabelText("Open Ratatoskr at login");
-  await fireEvent.click(login);
-  expect(login).toBeChecked();
+  const autoCheck = await screen.findByLabelText(
+    "Check for updates automatically",
+  );
+  await fireEvent.click(autoCheck);
+  expect(autoCheck).not.toBeChecked();
   await fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Local configuration changed; reload before saving",
@@ -514,7 +516,7 @@ test("failed reload during Discard & reload keeps the error visible and preserve
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Disk read failed during reload",
   );
-  expect(login).toBeChecked();
+  expect(autoCheck).not.toBeChecked();
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled(),
   );
@@ -556,17 +558,28 @@ test("clean Agents & machines auto-reloads on workspace refresh", async () => {
   await waitFor(() => expect(homeField).toHaveValue("/synced-home"));
 });
 
-test("Agents save that fails partway keeps unwritten edits and retries only them", async () => {
-  // Each structured source is its own backend write, checked against its hash.
+// Structured sources as the backend stores them: each save is checked against
+// the hash it replaces, and a retry of a save that already landed is accepted
+// without writing.
+function mockStructuredSources() {
   const disk = new Map<string, Omit<StructuredSource, "file">>();
   const writes: { file: string; hash: string }[] = [];
+  const faults = {
+    reject: (_file: string): string | null => null,
+    // The next read of this file after it is written fails once.
+    failReadAfterWrite: null as string | null,
+  };
+  let failRead: string | null = null;
   let version = 0;
-  let rejectHome = true;
   mockIPC(
     (cmd, args) => {
       if (cmd === "read_workspace") return reads();
       if (cmd === "read_structured_source") {
         const file = (args as { file: string }).file;
+        if (file === failRead) {
+          failRead = null;
+          throw new Error(`Cannot read ${file}`);
+        }
         if (!disk.has(file)) {
           const { hash, values } = fixtureIPC(
             cmd,
@@ -579,15 +592,22 @@ test("Agents save that fails partway keeps unwritten edits and retries only them
       if (cmd === "save_structured_source") {
         const source = args as unknown as StructuredSource;
         writes.push({ file: source.file, hash: source.hash });
-        if (source.hash !== disk.get(source.file)?.hash)
-          throw new Error("Source changed; reload before saving");
-        if (source.file === "machines/brunnr.toml" && rejectHome)
-          throw new Error("home must be an absolute path");
         // IPC args arrive as Svelte state proxies, which structuredClone rejects.
+        const values = JSON.stringify(source.values);
+        const stored = disk.get(source.file);
+        if (stored && values === JSON.stringify(stored.values)) return current;
+        if (source.hash !== stored?.hash)
+          throw new Error("Source changed; reload before saving");
+        const rejection = faults.reject(source.file);
+        if (rejection) throw new Error(rejection);
         disk.set(source.file, {
           hash: `${source.file}-v${++version}`,
-          values: JSON.parse(JSON.stringify(source.values)),
+          values: JSON.parse(values),
         });
+        if (source.file === faults.failReadAfterWrite) {
+          faults.failReadAfterWrite = null;
+          failRead = source.file;
+        }
         return current;
       }
       if (cmd === "startup_update" || cmd === "set_desktop_busy") return false;
@@ -595,12 +615,23 @@ test("Agents save that fails partway keeps unwritten edits and retries only them
     },
     { shouldMockEvents: true },
   );
+  return { disk, writes, faults };
+}
+
+async function openAgents() {
   await start();
   await fireEvent.click(
     screen.getByRole("button", { name: /Agents & machines/ }),
   );
   const home = (await screen.findAllByRole("textbox", { name: "Home" }))[0];
-  const skillsFolder = screen.getAllByLabelText("Skills folder")[0];
+  return { home, skillsFolder: screen.getAllByLabelText("Skills folder")[0] };
+}
+
+test("Agents save that fails partway keeps unwritten edits and retries only them", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.reject = (file) =>
+    file === "machines/brunnr.toml" ? "home must be an absolute path" : null;
+  const { home, skillsFolder } = await openAgents();
   const harnessesHash = disk.get("harnesses.toml")!.hash;
   const brunnrHash = disk.get("machines/brunnr.toml")!.hash;
 
@@ -624,7 +655,7 @@ test("Agents save that fails partway keeps unwritten edits and retries only them
   expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
 
   // Fixing the profile and saving again sends only the profile, unconflicted.
-  rejectHome = false;
+  faults.reject = () => null;
   await fireEvent.input(home, { target: { value: "/fixed-home" } });
   await fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
@@ -637,35 +668,84 @@ test("Agents save that fails partway keeps unwritten edits and retries only them
   expect(skillsFolder).toHaveValue("agent-skills");
 });
 
-test("Settings save that fails on the login item retries without a false conflict", async () => {
+test("Agents save whose read-back fails after a write retries without losing the remaining edits", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.failReadAfterWrite = "harnesses.toml";
+  const { home, skillsFolder } = await openAgents();
+  const harnessesHash = disk.get("harnesses.toml")!.hash;
+  const brunnrHash = disk.get("machines/brunnr.toml")!.hash;
+
+  // harnesses.toml lands, but reading it back fails before the profile is sent.
+  await fireEvent.input(skillsFolder, { target: { value: "agent-skills" } });
+  await fireEvent.input(home, { target: { value: "/new-home" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read harnesses.toml",
+  );
+  expect(writes).toEqual([{ file: "harnesses.toml", hash: harnessesHash }]);
+  expect(skillsFolder).toHaveValue("agent-skills");
+  expect(home).toHaveValue("/new-home");
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  // The retry resends harnesses.toml against its old hash. The backend accepts
+  // it as already saved, so the profile is written instead of a conflict.
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Discard & reload" })).toBeNull();
+  expect(writes.slice(1)).toEqual([
+    { file: "harnesses.toml", hash: harnessesHash },
+    { file: "machines/brunnr.toml", hash: brunnrHash },
+  ]);
+  expect(disk.get("harnesses.toml")!.values.claude).toMatchObject({
+    skills_dir: "agent-skills",
+  });
+  expect(disk.get("machines/brunnr.toml")!.values.home).toBe("/new-home");
+  expect(skillsFolder).toHaveValue("agent-skills");
+  expect(home).toHaveValue("/new-home");
+});
+
+// The local configuration as the backend stores it; see mockStructuredSources.
+function mockLocalSettings() {
   let local = {
     settings: structuredClone(fixture.local_settings),
     hash: "config-v1",
   };
   const expectedHashes: string[] = [];
+  const faults = { login: false, readAfterWrite: false };
+  let failRead = false;
   let login = false;
-  let loginFails = true;
   mockIPC(
     (cmd, args) => {
       if (cmd === "read_workspace") return reads();
-      if (cmd === "read_local_settings") return structuredClone(local);
+      if (cmd === "read_local_settings") {
+        if (failRead) {
+          failRead = false;
+          throw new Error("Cannot read the local configuration");
+        }
+        return structuredClone(local);
+      }
       if (cmd === "save_local_settings") {
         const { candidate, expectedHash } = args as {
           candidate: typeof local.settings;
           expectedHash: string;
         };
         expectedHashes.push(expectedHash);
+        const settings = JSON.stringify(candidate);
+        if (settings === JSON.stringify(local.settings)) return current;
         if (expectedHash !== local.hash)
           throw new Error("Local configuration changed; reload before saving");
         local = {
-          settings: JSON.parse(JSON.stringify(candidate)),
-          hash: `config-v${expectedHashes.length + 1}`,
+          settings: JSON.parse(settings),
+          hash: `config-v${Number(local.hash.slice(8)) + 1}`,
         };
+        failRead = faults.readAfterWrite;
+        faults.readAfterWrite = false;
         return current;
       }
       if (cmd === "login_enabled") return login;
       if (cmd === "set_login_enabled") {
-        if (loginFails) throw new Error("Could not register the login item");
+        if (faults.login) throw new Error("Could not register the login item");
         login = (args as { enabled: boolean }).enabled;
         return login;
       }
@@ -674,6 +754,15 @@ test("Settings save that fails on the login item retries without a false conflic
     },
     { shouldMockEvents: true },
   );
+  return {
+    local: () => local,
+    login: () => login,
+    expectedHashes,
+    faults,
+  };
+}
+
+async function openSettings() {
   await start();
   await fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
   const autoCheck = await screen.findByLabelText(
@@ -682,6 +771,13 @@ test("Settings save that fails on the login item retries without a false conflic
   const loginBox = screen.getByLabelText("Open Ratatoskr at login");
   expect(autoCheck).toBeChecked();
   expect(loginBox).not.toBeChecked();
+  return { autoCheck, loginBox };
+}
+
+test("Settings save that fails on the login item retries without a false conflict", async () => {
+  const backend = mockLocalSettings();
+  backend.faults.login = true;
+  const { autoCheck, loginBox } = await openSettings();
 
   // The configuration is written, then the login item fails.
   await fireEvent.click(autoCheck);
@@ -690,20 +786,54 @@ test("Settings save that fails on the login item retries without a false conflic
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Could not register the login item",
   );
-  expect(local.settings.updates.automatic).toBe(false);
+  expect(backend.local().settings.updates.automatic).toBe(false);
   expect(autoCheck).not.toBeChecked();
   expect(loginBox).toBeChecked();
   expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
 
-  // The retry carries the hash of the configuration it just wrote.
-  loginFails = false;
+  // Only the login item is still pending, so the retry leaves the
+  // configuration alone.
+  backend.faults.login = false;
   await fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(expectedHashes).toEqual(["config-v1", "config-v2"]);
-  expect(login).toBe(true);
+  expect(backend.expectedHashes).toEqual(["config-v1"]);
+  expect(backend.login()).toBe(true);
   expect(loginBox).toBeChecked();
   expect(autoCheck).not.toBeChecked();
+});
+
+test("Settings save whose read-back fails after the write still saves the login item on retry", async () => {
+  const backend = mockLocalSettings();
+  backend.faults.readAfterWrite = true;
+  const { autoCheck, loginBox } = await openSettings();
+
+  await fireEvent.click(autoCheck);
+  await fireEvent.click(loginBox);
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read the local configuration",
+  );
+  expect(backend.local()).toMatchObject({
+    hash: "config-v2",
+    settings: { updates: { automatic: false } },
+  });
+  expect(backend.login()).toBe(false);
+  expect(autoCheck).not.toBeChecked();
+  expect(loginBox).toBeChecked();
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  // The retry resends the configuration against its old hash. The backend
+  // accepts it as already saved, so the login item is set instead of a conflict.
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Discard & reload" })).toBeNull();
+  expect(backend.expectedHashes).toEqual(["config-v1", "config-v1"]);
+  expect(backend.local().hash).toBe("config-v2");
+  expect(backend.login()).toBe(true);
+  expect(autoCheck).not.toBeChecked();
+  expect(loginBox).toBeChecked();
 });
 
 test("in-flight clean reload never overwrites an edit started before IPC returns", async () => {

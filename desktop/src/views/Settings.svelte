@@ -172,25 +172,28 @@
     if (!settings) return;
     busy = true;
     try {
-      settings.alert =
-        alertKind === "pushover"
-          ? { kind: "pushover", token, user }
-          : alertKind === "ntfy"
-            ? { kind: "ntfy", url: topic, ...(authenticated ? { token } : {}) }
-            : alertKind === "system"
-              ? { kind: "system" }
-              : null;
-      settings.alert_command = alertKind === "custom" ? command : [];
-      onupdate(
-        await api.command<Snapshot>("save_local_settings", {
-          candidate: settings,
-          expectedHash: configHash,
-        }),
-      );
-      // The login item below can still fail. Take the written configuration
-      // as the new baseline first, so a retry does not resend it against a
-      // stale hash and trip a false conflict.
-      applyConfig(await readConfig());
+      if (config !== savedConfig) {
+        settings.alert =
+          alertKind === "pushover"
+            ? { kind: "pushover", token, user }
+            : alertKind === "ntfy"
+              ? { kind: "ntfy", url: topic, ...(authenticated ? { token } : {}) }
+              : alertKind === "system"
+                ? { kind: "system" }
+                : null;
+        settings.alert_command = alertKind === "custom" ? command : [];
+        onupdate(
+          await api.command<Snapshot>("save_local_settings", {
+            candidate: settings,
+            expectedHash: configHash,
+          }),
+        );
+        // The login item can still fail after this. Take the written
+        // configuration as the baseline, so editing it again before the
+        // retry uses its new hash. If this read fails, the retry resends it
+        // against the old hash, which the backend accepts as already saved.
+        applyConfig(await readConfig());
+      }
       if (runtimeOS !== "macos" && login !== savedLogin) {
         login = await api.command<boolean>("set_login_enabled", {
           enabled: login,

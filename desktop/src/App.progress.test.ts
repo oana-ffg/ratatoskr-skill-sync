@@ -26,7 +26,7 @@ async function settingsSave() {
   await screen.findByRole("heading", { name: /Skills/ });
   await fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
   await fireEvent.click(
-    await screen.findByLabelText("Open Ratatoskr at login"),
+    await screen.findByLabelText("Check for updates automatically"),
   );
   await fireEvent.click(screen.getByRole("button", { name: "Save" }));
 }

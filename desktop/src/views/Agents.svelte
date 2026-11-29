@@ -131,7 +131,9 @@
   }
   // Every file is its own backend write, so a later file can still fail after
   // this one is on disk. Re-read it straight away: the retry then sends only
-  // the files that were not written, each against its current hash.
+  // the files that were not written, each against its current hash. If the
+  // reply or this read fails after the write landed, the retry resends the
+  // file against its old hash, which the backend accepts as already saved.
   async function write(source: StructuredSource) {
     onupdate(await api.saveSource(source));
     const fresh = await api.source(source.file);

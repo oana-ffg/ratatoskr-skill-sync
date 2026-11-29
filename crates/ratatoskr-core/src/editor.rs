@@ -116,10 +116,18 @@ pub fn save_structured_source(
     values: toml::Table,
 ) -> Result<()> {
     let current = crate::read_source_file(settings, file)?;
+    let edited = toml::from_str::<toml::Table>(&current.text)
+        .map_err(anyhow::Error::from)
+        .and_then(|before| edit_toml_values(&current.text, &before, &values));
+    // A save can land and still be reported as failed (e.g. a failed refresh
+    // afterwards), so its retry carries the hash it replaced. Accept it without
+    // writing when the file already holds exactly these values; any other
+    // difference is a real conflict.
+    if edited.as_ref().is_ok_and(|text| *text == current.text) {
+        return Ok(());
+    }
     ensure!(current.hash == hash, "Source changed; reload before saving");
-    let before: toml::Table = toml::from_str(&current.text)?;
-    let text = edit_toml_values(&current.text, &before, &values)?;
-    crate::write_source_file(settings, file, &text, hash)
+    crate::write_source_file(settings, file, &edited?, hash)
 }
 
 fn edit_toml_values(source: &str, before: &toml::Table, after: &toml::Table) -> Result<String> {
@@ -158,9 +166,14 @@ pub struct LocalConfiguration {
 }
 pub fn local_configuration(path: &Path) -> Result<LocalConfiguration> {
     no_symlinks(path)?;
+    // Parse and hash the same bytes, so an external edit cannot pair these
+    // settings with a newer hash.
+    let text = fs::read_to_string(path)?;
+    let settings: Settings = toml::from_str(&text)?;
+    settings.validate()?;
     Ok(LocalConfiguration {
-        settings: crate::load(path)?,
-        hash: crate::content::hash(&fs::read(path)?),
+        settings,
+        hash: crate::content::hash(text.as_bytes()),
     })
 }
 pub fn save_local_configuration(
@@ -170,11 +183,16 @@ pub fn save_local_configuration(
 ) -> Result<()> {
     no_symlinks(path)?;
     let text = fs::read_to_string(path)?;
+    let edited = edit_local_configuration(&text, candidate);
+    // Accept a retry of a save that already landed; see save_structured_source.
+    if edited.as_ref().is_ok_and(|(_, edited)| *edited == text) {
+        return Ok(());
+    }
     ensure!(
         crate::content::hash(text.as_bytes()) == expected_hash,
         "Local configuration changed; reload before saving"
     );
-    let current: Settings = toml::from_str(&text)?;
+    let (current, edited) = edited?;
     ensure!(
         candidate.source == current.source
             && candidate.machine == current.machine
@@ -183,19 +201,24 @@ pub fn save_local_configuration(
         "Use workspace/project actions to change locations"
     );
     candidate.validate()?;
+    atomic_write(path, edited.as_bytes())
+}
+/// The parsed current settings and `text` patched to hold `candidate`.
+fn edit_local_configuration(text: &str, candidate: &Settings) -> Result<(Settings, String)> {
+    let current: Settings = toml::from_str(text)?;
     let mut before = toml::Value::try_from(&current)?;
     // Compare the on-disk alert keys: deserialization upgrades v0.2.1 references.
     // Otherwise patching would leave token_env/user_env beside the new keys.
-    if let Some(alert) = toml::from_str::<toml::Table>(&text)?.get("alert") {
+    if let Some(alert) = toml::from_str::<toml::Table>(text)?.get("alert") {
         before["alert"] = alert.clone();
     }
     let after = toml::Value::try_from(candidate)?;
     let edited = edit_toml_values(
-        &text,
+        text,
         before.as_table().context("Invalid settings")?,
         after.as_table().context("Invalid settings")?,
     )?;
-    atomic_write(path, edited.as_bytes())
+    Ok((current, edited))
 }
 
 #[derive(Serialize)]

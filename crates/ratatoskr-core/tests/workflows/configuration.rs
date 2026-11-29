@@ -88,7 +88,7 @@ fn adding_agent_definition_preserves_existing_text_and_comments() {
 }
 
 #[test]
-fn structured_machine_and_local_settings_keep_comments_and_refuse_concurrent_changes() {
+fn structured_and_local_settings_keep_comments_accept_retries_and_refuse_conflicts() {
     let f = Fixture::new();
     let file = "machines/test.toml";
     let path = f.settings.source.join(file);
@@ -104,9 +104,19 @@ fn structured_machine_and_local_settings_keep_comments_and_refuse_concurrent_cha
     let saved = fs::read_to_string(&path).unwrap();
     assert!(saved.starts_with("# Keep profile comment\n"));
     assert!(saved.contains("[paths]\nvault='/knowledge'"));
+    // A retry of a save that already landed succeeds without writing; any
+    // other change against the replaced hash is a conflict.
+    ratatoskr_core::save_structured_source(&f.settings, file, &doc.hash, doc.values.clone())
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    doc.values.insert(
+        "capabilities".into(),
+        toml::Value::try_from(vec!["bitwarden"]).unwrap(),
+    );
     assert!(
         ratatoskr_core::save_structured_source(&f.settings, file, &doc.hash, doc.values).is_err()
     );
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     let config = f.root.join("config.toml");
     save(&config, &f.settings).unwrap();
     let original = format!("# Local settings\n{}", fs::read_to_string(&config).unwrap());
@@ -118,9 +128,14 @@ fn structured_machine_and_local_settings_keep_comments_and_refuse_concurrent_cha
         fs::read_to_string(&config).unwrap(),
         original.replace("00:00", "03:15")
     );
+    let stored = fs::read_to_string(&config).unwrap();
+    ratatoskr_core::save_local_configuration(&config, &local.settings, &local.hash).unwrap();
+    assert_eq!(fs::read_to_string(&config).unwrap(), stored);
+    local.settings.updates.time = "04:30".into();
     assert!(
         ratatoskr_core::save_local_configuration(&config, &local.settings, &local.hash).is_err()
     );
+    assert_eq!(fs::read_to_string(&config).unwrap(), stored);
 }
 
 #[test]
