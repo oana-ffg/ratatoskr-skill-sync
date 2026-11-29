@@ -44,6 +44,13 @@ sync becomes stale. The local watchdog must distinguish an intentional **Quit**
 or disabled login startup from a crash; an external monitor needs an explicitly
 configured destination. Neither is installed by this change.
 
+## v0.2.27 release notes
+
+- **Open editors pick up changes on disk automatically.** Skills, global instructions, Agents & machines and Settings reload on workspace refresh or window focus when there are no unsaved edits. Drafts stay in place while you edit.
+- **Resolve save conflicts in the editor.** For skill and instruction drafts, **Review changes…** shows the latest file and your draft side by side. You can combine non-overlapping edits into a draft to review and save, reload the latest file and discard the draft, or keep your draft to overwrite the file on your next save. Agents & machines and Settings offer **Discard & reload** when there are unsaved edits. A successful discard clears the old save error.
+- **Retry a partially failed save without losing the remaining edits.** If some changes in Agents & machines or Settings save before a later step fails, Ratatoskr remembers what was saved and keeps the remaining edits available to retry. This avoids a false source conflict on the next save.
+- Macs on v0.2.26 receive this update through the launchd helper, with automatic updates and Background sync enabled. Windows on v0.2.26 receives it through the running tray's supervised updater.
+
 ## v0.2.26 release notes
 
 - **New Antigravity agent preset.** Google Antigravity installs skills to `~/.gemini/config/skills` and global instructions to `~/.gemini/config/AGENTS.md`. See [agent presets](agent-presets.md) for its overlap with Gemini CLI and hosts that pass `--gemini-dir`.
