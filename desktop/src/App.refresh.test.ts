@@ -586,6 +586,8 @@ function mockStructuredSources() {
     reject: (_file: string): string | null => null,
     // The next read of this file after it is written fails once.
     failReadAfterWrite: null as string | null,
+    // Writing this file succeeds once, but the snapshot after it fails.
+    failSnapshotAfterWrite: null as string | null,
   };
   let failRead: string | null = null;
   let version = 0;
@@ -621,9 +623,18 @@ function mockStructuredSources() {
           hash: `${source.file}-v${++version}`,
           values: JSON.parse(values),
         });
+        if (!current.source_files.includes(source.file))
+          current = {
+            ...current,
+            source_files: [...current.source_files, source.file],
+          };
         if (source.file === faults.failReadAfterWrite) {
           faults.failReadAfterWrite = null;
           failRead = source.file;
+        }
+        if (source.file === faults.failSnapshotAfterWrite) {
+          faults.failSnapshotAfterWrite = null;
+          throw new Error("Cannot read the workspace");
         }
         return current;
       }
@@ -789,6 +800,60 @@ test("Agents edit reverted after an unconfirmed save that was then changed elsew
   expect(writes).toHaveLength(1);
   expect(disk.get("harnesses.toml")!.hash).toBe("external");
   expect(skillsFolder).toHaveValue(original);
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+});
+
+test("Agents retry of a new profile whose snapshot failed after it was written keeps the profile", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.failSnapshotAfterWrite = "machines/eir.toml";
+  await openAgents();
+
+  await fireEvent.click(screen.getByRole("button", { name: "＋ Add machine" }));
+  await fireEvent.input(screen.getByLabelText("Machine identifier"), {
+    target: { value: "eir" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read the workspace",
+  );
+  expect(disk.has("machines/eir.toml")).toBe(true);
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  // The retry finds the profile on disk, so it writes nothing and keeps it.
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(writes.map((write) => write.file)).toEqual(["machines/eir.toml"]);
+  expect(screen.getByRole("heading", { name: /Eir$/ })).toBeInTheDocument();
+});
+
+test("Agents retry reports a conflict on an unconfirmed save before writing other files", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.failReadAfterWrite = "machines/brunnr.toml";
+  const { home, skillsFolder } = await openAgents();
+  const harnesses = structuredClone(disk.get("harnesses.toml")!);
+
+  await fireEvent.input(home, { target: { value: "/new-home" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read machines/brunnr.toml",
+  );
+
+  // Someone else changes the profile; harnesses.toml is then edited here.
+  const changed = structuredClone(disk.get("machines/brunnr.toml")!);
+  changed.values.home = "/elsewhere";
+  disk.set("machines/brunnr.toml", { ...changed, hash: "external" });
+  await fireEvent.input(skillsFolder, { target: { value: "agent-skills" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Source changed; reload before saving",
+    ),
+  );
+  expect(writes.map((write) => write.file)).toEqual(["machines/brunnr.toml"]);
+  expect(disk.get("harnesses.toml")).toEqual(harnesses);
+  expect(skillsFolder).toHaveValue("agent-skills");
   expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
 });
 

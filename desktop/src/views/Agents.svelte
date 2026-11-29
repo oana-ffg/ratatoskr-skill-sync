@@ -131,12 +131,20 @@
   export async function save() {
     busy = true;
     try {
-      const pending = unsaved;
-      for (const source of pending) {
-        const current = await reconcile(source);
-        if (JSON.stringify(current) !== saved?.[current.file])
-          await write(current);
+      const recovering = Object.keys(attempts).length > 0;
+      // Settle every unconfirmed save before writing anything, so a conflict
+      // is reported while no other file has been written.
+      const pending: StructuredSource[] = [];
+      for (const source of unsaved) pending.push(await reconcile(source));
+      // An unconfirmed save may have created a file the workspace does not
+      // list yet, and load() reads the profiles the workspace lists.
+      if (recovering) {
+        const w = await api.workspace();
+        if (w) onupdate(w);
       }
+      for (const source of pending)
+        if (JSON.stringify(source) !== saved?.[source.file])
+          await write(source);
       await load();
     } finally {
       busy = false;
