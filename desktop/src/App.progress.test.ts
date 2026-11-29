@@ -144,6 +144,7 @@ test("Agents saves several files with separate channels through the same progres
   await fireEvent.input(homes[1], { target: { value: "/second-home" } });
   await fireEvent.click(screen.getByRole("button", { name: "Save" }));
   const status = screen.getByRole("status", { name: "Save progress" });
+  await waitFor(() => expect(requests).toHaveLength(1));
   await act(() => requests[0].channel.onmessage("Committing…"));
   expect(status).toHaveTextContent("Committing…");
   await act(() => requests[0].pending.resolve(fixture.workspace));

@@ -828,6 +828,89 @@ test("Agents retry of a new profile whose snapshot failed after it was written k
   expect(screen.getByRole("heading", { name: /Eir$/ })).toBeInTheDocument();
 });
 
+// Adds the machine profile `eir` with a custom Home and saves it; the write
+// lands, but the workspace snapshot after it fails.
+async function saveNewProfileWithFailedSnapshot(
+  faults: ReturnType<typeof mockStructuredSources>["faults"],
+) {
+  faults.failSnapshotAfterWrite = "machines/eir.toml";
+  await openAgents();
+  await fireEvent.click(screen.getByRole("button", { name: "＋ Add machine" }));
+  await fireEvent.input(screen.getByLabelText("Machine identifier"), {
+    target: { value: "eir" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
+  const homes = screen.getAllByRole("textbox", { name: "Home" });
+  await fireEvent.input(homes[homes.length - 1], {
+    target: { value: "/eir-home" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read the workspace",
+  );
+}
+
+test("Agents retry of a new profile whose workspace read fails stays retryable", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  await saveNewProfileWithFailedSnapshot(faults);
+
+  // The retry reconciles the profile, but the workspace cannot be read.
+  reads.mockImplementationOnce(() => {
+    throw new Error("Workspace unavailable");
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Workspace unavailable",
+    ),
+  );
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(writes.map((write) => write.file)).toEqual(["machines/eir.toml"]);
+  expect(screen.getByRole("heading", { name: /Eir$/ })).toBeInTheDocument();
+  expect(disk.get("machines/eir.toml")!.values.home).toBe("/eir-home");
+});
+
+test("Agents discard after a new profile whose snapshot failed shows the profile from disk", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  await saveNewProfileWithFailedSnapshot(faults);
+
+  // A discard that cannot read the workspace keeps the unconfirmed save.
+  reads.mockImplementationOnce(() => {
+    throw new Error("Workspace unavailable");
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+  await waitFor(() =>
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Workspace unavailable",
+    ),
+  );
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  await fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("heading", { name: /Eir$/ })).toBeInTheDocument();
+  const homes = screen.getAllByRole("textbox", { name: "Home" });
+  expect(homes[homes.length - 1]).toHaveValue("/eir-home");
+
+  // Adding the profile again cannot replace it with defaults.
+  await fireEvent.click(screen.getByRole("button", { name: "＋ Add machine" }));
+  await fireEvent.input(screen.getByLabelText("Machine identifier"), {
+    target: { value: "eir" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
+  expect((await screen.findAllByRole("alert"))[0]).toHaveTextContent(
+    "A profile named eir already exists",
+  );
+  expect(writes.map((write) => write.file)).toEqual(["machines/eir.toml"]);
+  expect(disk.get("machines/eir.toml")!.values.home).toBe("/eir-home");
+});
+
 test("Agents retry reports a conflict on an unconfirmed save before writing other files", async () => {
   const { disk, writes, faults } = mockStructuredSources();
   faults.failReadAfterWrite = "machines/brunnr.toml";

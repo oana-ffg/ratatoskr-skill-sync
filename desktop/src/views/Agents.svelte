@@ -36,7 +36,8 @@
   let saved = $state.raw<Record<string, string> | null>(null);
   // Saves whose outcome is unknown, by file: the hash they replaced and the
   // values sent, serialized. Such a file may hold them on disk although its
-  // baseline does not, so it stays unsaved until the next save reconciles it.
+  // baseline does not, so it stays unsaved until a save has reconciled it
+  // and read the workspace, or a discard has read the workspace and files.
   let attempts = $state.raw<Record<string, { hash: string; values: string }>>(
     {},
   );
@@ -126,22 +127,20 @@
   }
   export async function discard(): Promise<boolean> {
     adding = null;
+    await refreshUnconfirmed();
     return load();
   }
   export async function save() {
     busy = true;
     try {
-      const recovering = Object.keys(attempts).length > 0;
       // Settle every unconfirmed save before writing anything, so a conflict
-      // is reported while no other file has been written.
+      // is reported while no other file has been written. The saves stay
+      // unconfirmed until the workspace is read too, so a failed read leaves
+      // them to the next retry.
       const pending: StructuredSource[] = [];
       for (const source of unsaved) pending.push(await reconcile(source));
-      // An unconfirmed save may have created a file the workspace does not
-      // list yet, and load() reads the profiles the workspace lists.
-      if (recovering) {
-        const w = await api.workspace();
-        if (w) onupdate(w);
-      }
+      await refreshUnconfirmed();
+      attempts = {};
       for (const source of pending)
         if (JSON.stringify(source) !== saved?.[source.file])
           await write(source);
@@ -166,6 +165,14 @@
     adopt(await api.source(source.file));
     settle(source.file);
   }
+  // An unconfirmed save may have created a file the workspace does not list
+  // yet, and load() reads the profiles the workspace lists. Reads the
+  // workspace only while such a save is unconfirmed.
+  async function refreshUnconfirmed() {
+    if (Object.keys(attempts).length === 0) return;
+    const w = await api.workspace();
+    if (w) onupdate(w);
+  }
   // The backend compares an unknown save with the file: it returns the file
   // if the save landed or nothing did, which becomes the baseline that
   // further edits are based on, and reports a conflict if anyone else changed
@@ -178,7 +185,6 @@
       attempt.hash,
       JSON.parse(attempt.values),
     );
-    settle(fresh.file);
     // It landed and the form still holds what it sent: nothing is left to do.
     if (
       fresh.hash !== attempt.hash &&
@@ -231,6 +237,12 @@
     try {
       const file = `machines/${newMachine}.toml`;
       const source = await api.source(file);
+      // The workspace may not list a profile yet that is already on disk.
+      if (
+        profiles.some((p) => p.file === file) ||
+        Object.keys(source.values).length > 0
+      )
+        throw new Error(`A profile named ${newMachine} already exists`);
       source.values = {
         os: "macos",
         mode: "staging",
