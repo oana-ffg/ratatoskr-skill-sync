@@ -31,7 +31,9 @@
   } = $props();
   let agents = $state<StructuredSource | null>(null);
   let profiles = $state<StructuredSource[]>([]);
-  let originals = $state("");
+  // What each file the form edits holds on disk, as serialized when last read.
+  // A newly added machine profile has no entry until it is first written.
+  let saved = $state.raw<Record<string, string> | null>(null);
   let adding = $state<"agent" | "machine" | null>(null);
   let target = $state<AgentTarget>({
     tag: "",
@@ -47,8 +49,14 @@
   let disposed = false;
   let loadRequest = 0;
   let lastSync: number | null = null;
-  const serialized = $derived(JSON.stringify([agents, profiles]));
-  const dirty = $derived(!!originals && serialized !== originals);
+  const unsaved = $derived.by(() => {
+    const baseline = saved;
+    if (!baseline) return [];
+    return (agents ? [agents, ...profiles] : profiles).filter(
+      (source) => JSON.stringify(source) !== baseline[source.file],
+    );
+  });
+  const dirty = $derived(unsaved.length > 0);
   $effect(() => onunsaved?.(dirty));
   $effect(() => ondirty(dirty || adding !== null || busy));
   onMount(() => {
@@ -66,7 +74,7 @@
     if (token === lastSync) return;
     lastSync = token;
     if (
-      !untrack(() => originals) ||
+      !untrack(() => saved) ||
       untrack(() => dirty || busy || adding !== null)
     )
       return;
@@ -83,16 +91,29 @@
       );
       if (disposed || request !== loadRequest) return false;
       if (background && (dirty || busy || adding !== null)) return false;
-      const nextOriginals = JSON.stringify([a, p]);
-      if (background && nextOriginals === originals) return true;
+      const next = Object.fromEntries(
+        [a, ...p].map((source) => [source.file, JSON.stringify(source)]),
+      );
+      if (background && sameFiles(next, saved)) return true;
       agents = a;
       profiles = p;
-      originals = nextOriginals;
+      saved = next;
       return true;
     } catch (e) {
       if (!disposed && request === loadRequest) onerror(e);
       return false;
     }
+  }
+  function sameFiles(
+    next: Record<string, string>,
+    current: Record<string, string> | null,
+  ) {
+    const files = Object.keys(next);
+    return (
+      !!current &&
+      files.length === Object.keys(current).length &&
+      files.every((file) => next[file] === current[file])
+    );
   }
   export async function discard(): Promise<boolean> {
     adding = null;
@@ -101,22 +122,22 @@
   export async function save() {
     busy = true;
     try {
-      if (
-        agents &&
-        JSON.stringify(agents) !== JSON.stringify(JSON.parse(originals)[0])
-      )
-        onupdate(await api.saveSource(agents));
-      for (const profile of profiles) {
-        const old = (JSON.parse(originals)[1] as StructuredSource[]).find(
-          (p) => p.file === profile.file,
-        );
-        if (JSON.stringify(profile) !== JSON.stringify(old))
-          onupdate(await api.saveSource(profile));
-      }
+      const pending = unsaved;
+      for (const source of pending) await write(source);
       await load();
     } finally {
       busy = false;
     }
+  }
+  // Every file is its own backend write, so a later file can still fail after
+  // this one is on disk. Re-read it straight away: the retry then sends only
+  // the files that were not written, each against its current hash.
+  async function write(source: StructuredSource) {
+    onupdate(await api.saveSource(source));
+    const fresh = await api.source(source.file);
+    if (fresh.file === agents?.file) agents = fresh;
+    else profiles = profiles.map((p) => (p.file === fresh.file ? fresh : p));
+    saved = { ...saved, [fresh.file]: JSON.stringify(fresh) };
   }
   function preset(p: Preset) {
     target = structuredClone(p.target);

@@ -25,8 +25,11 @@
   let runtimeOS = $state("");
   let trayMode = $state(false);
   let updates = $state<Snapshot["updates"] | null>(null);
+  type LocalConfig = { settings: LocalSettings; hash: string };
   let settings = $state<LocalSettings | null>(null);
-  let original = $state("");
+  // The local configuration and the login item are separate writes, so each
+  // keeps its own saved baseline.
+  let savedConfig = $state("");
   let configHash = $state("");
   let login = $state(false);
   let savedLogin = $state(false);
@@ -55,10 +58,9 @@
   let disposed = false;
   let loadRequest = 0;
   let lastSync: number | null = null;
-  const serialized = $derived(
+  const config = $derived(
     JSON.stringify({
       settings,
-      login,
       alertKind,
       token,
       user,
@@ -67,7 +69,9 @@
       command,
     }),
   );
-  const dirty = $derived(!!original && serialized !== original);
+  const dirty = $derived(
+    !!savedConfig && (config !== savedConfig || login !== savedLogin),
+  );
   $effect(() => onunsaved?.(dirty));
   $effect(() => ondirty(dirty || busy));
   onMount(() => {
@@ -103,9 +107,7 @@
         return true;
       }
       const [candidate, enabled, profile] = await Promise.all([
-        api.command<{ settings: LocalSettings; hash: string }>(
-          "read_local_settings",
-        ),
+        readConfig(),
         nextOS === "macos"
           ? Promise.resolve(false)
           : api.command<boolean>("login_enabled"),
@@ -125,8 +127,6 @@
         return true;
       runtimeOS = nextOS;
       updates = nextUpdates;
-      settings = candidate.settings;
-      configHash = candidate.hash;
       profileHash = profile.hash;
       login = enabled;
       savedLogin = login;
@@ -139,32 +139,31 @@
           : profile.values.os === "windows"
             ? { kind: "windows-credential", target: "" }
             : { kind: "environment", variable: "" };
-      const alert = settings.alert;
-      alertKind =
-        alert?.kind ?? (settings.alert_command.length ? "custom" : "none");
-      token =
-        alert && alert.kind !== "system" && alert.token
-          ? alert.token
-          : { ...defaultSecret };
-      user = alert?.kind === "pushover" ? alert.user : { ...defaultSecret };
-      topic = alert?.kind === "ntfy" ? alert.url : "";
-      authenticated = alert?.kind === "ntfy" && !!alert.token;
-      command = [...settings.alert_command];
-      original = JSON.stringify({
-        settings,
-        login,
-        alertKind,
-        token,
-        user,
-        topic,
-        authenticated,
-        command,
-      });
+      applyConfig(candidate);
       return true;
     } catch (e) {
       if (!disposed && request === loadRequest) onerror(e);
       return false;
     }
+  }
+  function applyConfig(candidate: LocalConfig) {
+    settings = candidate.settings;
+    configHash = candidate.hash;
+    const alert = settings.alert;
+    alertKind =
+      alert?.kind ?? (settings.alert_command.length ? "custom" : "none");
+    token =
+      alert && alert.kind !== "system" && alert.token
+        ? alert.token
+        : { ...defaultSecret };
+    user = alert?.kind === "pushover" ? alert.user : { ...defaultSecret };
+    topic = alert?.kind === "ntfy" ? alert.url : "";
+    authenticated = alert?.kind === "ntfy" && !!alert.token;
+    command = [...settings.alert_command];
+    savedConfig = config;
+  }
+  function readConfig() {
+    return api.command<LocalConfig>("read_local_settings");
   }
   export async function discard(): Promise<boolean> {
     return load();
@@ -188,10 +187,16 @@
           expectedHash: configHash,
         }),
       );
-      if (runtimeOS !== "macos" && login !== savedLogin)
+      // The login item below can still fail. Take the written configuration
+      // as the new baseline first, so a retry does not resend it against a
+      // stale hash and trip a false conflict.
+      applyConfig(await readConfig());
+      if (runtimeOS !== "macos" && login !== savedLogin) {
         login = await api.command<boolean>("set_login_enabled", {
           enabled: login,
         });
+        savedLogin = login;
+      }
       await load();
     } finally {
       busy = false;
@@ -285,7 +290,6 @@
         if (status && !dirty) {
           login = status.login_enabled;
           savedLogin = login;
-          original = serialized;
         }
       }}
     />

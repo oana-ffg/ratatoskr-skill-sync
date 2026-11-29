@@ -5,7 +5,12 @@ import { mockIPC, clearMocks } from "@tauri-apps/api/mocks";
 import { fixture, fixtureIPC, oracle } from "../tests/fixture";
 import App from "./App.svelte";
 import { emit } from "@tauri-apps/api/event";
-import type { Snapshot, ApplyReply, SourceDocument } from "./api";
+import type {
+  Snapshot,
+  ApplyReply,
+  SourceDocument,
+  StructuredSource,
+} from "./api";
 const native = vi.hoisted(() => ({
   close: new Set<(event: { preventDefault: () => void }) => void>(),
   visible: true,
@@ -549,6 +554,156 @@ test("clean Agents & machines auto-reloads on workspace refresh", async () => {
   hash = "profile-v2";
   await vi.advanceTimersByTimeAsync(60_000);
   await waitFor(() => expect(homeField).toHaveValue("/synced-home"));
+});
+
+test("Agents save that fails partway keeps unwritten edits and retries only them", async () => {
+  // Each structured source is its own backend write, checked against its hash.
+  const disk = new Map<string, Omit<StructuredSource, "file">>();
+  const writes: { file: string; hash: string }[] = [];
+  let version = 0;
+  let rejectHome = true;
+  mockIPC(
+    (cmd, args) => {
+      if (cmd === "read_workspace") return reads();
+      if (cmd === "read_structured_source") {
+        const file = (args as { file: string }).file;
+        if (!disk.has(file)) {
+          const { hash, values } = fixtureIPC(
+            cmd,
+            args as Record<string, unknown>,
+          ) as StructuredSource;
+          disk.set(file, { hash, values });
+        }
+        return structuredClone({ file, ...disk.get(file)! });
+      }
+      if (cmd === "save_structured_source") {
+        const source = args as unknown as StructuredSource;
+        writes.push({ file: source.file, hash: source.hash });
+        if (source.hash !== disk.get(source.file)?.hash)
+          throw new Error("Source changed; reload before saving");
+        if (source.file === "machines/brunnr.toml" && rejectHome)
+          throw new Error("home must be an absolute path");
+        // IPC args arrive as Svelte state proxies, which structuredClone rejects.
+        disk.set(source.file, {
+          hash: `${source.file}-v${++version}`,
+          values: JSON.parse(JSON.stringify(source.values)),
+        });
+        return current;
+      }
+      if (cmd === "startup_update" || cmd === "set_desktop_busy") return false;
+      return fixtureIPC(cmd, args as Record<string, unknown>);
+    },
+    { shouldMockEvents: true },
+  );
+  await start();
+  await fireEvent.click(
+    screen.getByRole("button", { name: /Agents & machines/ }),
+  );
+  const home = (await screen.findAllByRole("textbox", { name: "Home" }))[0];
+  const skillsFolder = screen.getAllByLabelText("Skills folder")[0];
+  const harnessesHash = disk.get("harnesses.toml")!.hash;
+  const brunnrHash = disk.get("machines/brunnr.toml")!.hash;
+
+  // harnesses.toml is written first, then the brunnr profile is rejected.
+  await fireEvent.input(skillsFolder, { target: { value: "agent-skills" } });
+  await fireEvent.input(home, { target: { value: "relative-home" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "home must be an absolute path",
+  );
+  expect(screen.queryByRole("button", { name: "Discard & reload" })).toBeNull();
+  expect(writes).toEqual([
+    { file: "harnesses.toml", hash: harnessesHash },
+    { file: "machines/brunnr.toml", hash: brunnrHash },
+  ]);
+  expect(disk.get("harnesses.toml")!.values.claude).toMatchObject({
+    skills_dir: "agent-skills",
+  });
+  expect(skillsFolder).toHaveValue("agent-skills");
+  expect(home).toHaveValue("relative-home");
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  // Fixing the profile and saving again sends only the profile, unconflicted.
+  rejectHome = false;
+  await fireEvent.input(home, { target: { value: "/fixed-home" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(writes.slice(2)).toEqual([
+    { file: "machines/brunnr.toml", hash: brunnrHash },
+  ]);
+  expect(disk.get("machines/brunnr.toml")!.values.home).toBe("/fixed-home");
+  expect(home).toHaveValue("/fixed-home");
+  expect(skillsFolder).toHaveValue("agent-skills");
+});
+
+test("Settings save that fails on the login item retries without a false conflict", async () => {
+  let local = {
+    settings: structuredClone(fixture.local_settings),
+    hash: "config-v1",
+  };
+  const expectedHashes: string[] = [];
+  let login = false;
+  let loginFails = true;
+  mockIPC(
+    (cmd, args) => {
+      if (cmd === "read_workspace") return reads();
+      if (cmd === "read_local_settings") return structuredClone(local);
+      if (cmd === "save_local_settings") {
+        const { candidate, expectedHash } = args as {
+          candidate: typeof local.settings;
+          expectedHash: string;
+        };
+        expectedHashes.push(expectedHash);
+        if (expectedHash !== local.hash)
+          throw new Error("Local configuration changed; reload before saving");
+        local = {
+          settings: JSON.parse(JSON.stringify(candidate)),
+          hash: `config-v${expectedHashes.length + 1}`,
+        };
+        return current;
+      }
+      if (cmd === "login_enabled") return login;
+      if (cmd === "set_login_enabled") {
+        if (loginFails) throw new Error("Could not register the login item");
+        login = (args as { enabled: boolean }).enabled;
+        return login;
+      }
+      if (cmd === "startup_update" || cmd === "set_desktop_busy") return false;
+      return fixtureIPC(cmd, args as Record<string, unknown>);
+    },
+    { shouldMockEvents: true },
+  );
+  await start();
+  await fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+  const autoCheck = await screen.findByLabelText(
+    "Check for updates automatically",
+  );
+  const loginBox = screen.getByLabelText("Open Ratatoskr at login");
+  expect(autoCheck).toBeChecked();
+  expect(loginBox).not.toBeChecked();
+
+  // The configuration is written, then the login item fails.
+  await fireEvent.click(autoCheck);
+  await fireEvent.click(loginBox);
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Could not register the login item",
+  );
+  expect(local.settings.updates.automatic).toBe(false);
+  expect(autoCheck).not.toBeChecked();
+  expect(loginBox).toBeChecked();
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+  // The retry carries the hash of the configuration it just wrote.
+  loginFails = false;
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(expectedHashes).toEqual(["config-v1", "config-v2"]);
+  expect(login).toBe(true);
+  expect(loginBox).toBeChecked();
+  expect(autoCheck).not.toBeChecked();
 });
 
 test("in-flight clean reload never overwrites an edit started before IPC returns", async () => {
