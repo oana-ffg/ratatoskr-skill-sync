@@ -88,7 +88,7 @@ fn adding_agent_definition_preserves_existing_text_and_comments() {
 }
 
 #[test]
-fn structured_and_local_settings_keep_comments_accept_retries_and_refuse_conflicts() {
+fn structured_machine_and_local_settings_keep_comments_and_refuse_concurrent_changes() {
     let f = Fixture::new();
     let file = "machines/test.toml";
     let path = f.settings.source.join(file);
@@ -104,19 +104,9 @@ fn structured_and_local_settings_keep_comments_accept_retries_and_refuse_conflic
     let saved = fs::read_to_string(&path).unwrap();
     assert!(saved.starts_with("# Keep profile comment\n"));
     assert!(saved.contains("[paths]\nvault='/knowledge'"));
-    // A retry of a save that already landed succeeds without writing; any
-    // other change against the replaced hash is a conflict.
-    ratatoskr_core::save_structured_source(&f.settings, file, &doc.hash, doc.values.clone())
-        .unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
-    doc.values.insert(
-        "capabilities".into(),
-        toml::Value::try_from(vec!["bitwarden"]).unwrap(),
-    );
     assert!(
         ratatoskr_core::save_structured_source(&f.settings, file, &doc.hash, doc.values).is_err()
     );
-    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     let config = f.root.join("config.toml");
     save(&config, &f.settings).unwrap();
     let original = format!("# Local settings\n{}", fs::read_to_string(&config).unwrap());
@@ -128,47 +118,67 @@ fn structured_and_local_settings_keep_comments_accept_retries_and_refuse_conflic
         fs::read_to_string(&config).unwrap(),
         original.replace("00:00", "03:15")
     );
-    let stored = fs::read_to_string(&config).unwrap();
-    ratatoskr_core::save_local_configuration(&config, &local.settings, &local.hash).unwrap();
-    assert_eq!(fs::read_to_string(&config).unwrap(), stored);
-    local.settings.updates.time = "04:30".into();
     assert!(
         ratatoskr_core::save_local_configuration(&config, &local.settings, &local.hash).is_err()
     );
-    assert_eq!(fs::read_to_string(&config).unwrap(), stored);
 }
 
 #[test]
-fn unchanged_saves_still_pass_the_checks_a_write_makes() {
+fn unconfirmed_saves_reconcile_against_what_the_file_holds() {
     let f = Fixture::new();
-    // An empty table leaves an empty instructions file unchanged, but only
-    // save_global_instructions may write that file.
-    let instructions = f.settings.source.join("global/AGENTS.md");
-    fs::create_dir_all(instructions.parent().unwrap()).unwrap();
-    fs::write(&instructions, "").unwrap();
-    let doc = ratatoskr_core::structured_source(&f.settings, "global/AGENTS.md").unwrap();
-    let error = ratatoskr_core::save_structured_source(
-        &f.settings,
-        "global/AGENTS.md",
-        &doc.hash,
-        toml::Table::new(),
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("save_global_instructions"));
-    assert_eq!(fs::read_to_string(&instructions).unwrap(), "");
+    let file = "machines/test.toml";
+    let path = f.settings.source.join(file);
+    let before = ratatoskr_core::structured_source(&f.settings, file).unwrap();
+    let mut attempt = before.values.clone();
+    attempt.insert("big".into(), toml::Value::Integer(1 << 53));
+    let reconcile = |values: &toml::Table| {
+        ratatoskr_core::reconcile_structured_source(&f.settings, file, &before.hash, values)
+    };
+    // Still the content the save replaced: it did not land.
+    assert_eq!(reconcile(&attempt).unwrap().hash, before.hash);
+    // Exactly the values sent: it landed.
+    ratatoskr_core::save_structured_source(&f.settings, file, &before.hash, attempt.clone())
+        .unwrap();
+    let landed = reconcile(&attempt).unwrap();
+    assert_ne!(landed.hash, before.hash);
+    assert_eq!(landed.values, attempt);
+    // Anything else is a conflict, compared exactly: JSON numbers would make
+    // 2^53 and 2^53 + 1 equal.
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("9007199254740992", "9007199254740993")).unwrap();
+    assert!(
+        reconcile(&attempt)
+            .err()
+            .expect("a conflict")
+            .to_string()
+            .contains("Source changed")
+    );
 
-    // Settings that already match the file are still validated.
+    // A local configuration that omits defaulted settings, such as an unset
+    // alert, holds a candidate that spells them out.
     let config = f.root.join("config.toml");
     save(&config, &f.settings).unwrap();
     let local = ratatoskr_core::local_configuration(&config).unwrap();
-    let invalid = fs::read_to_string(&config)
-        .unwrap()
-        .replace("00:00", "25:00");
-    fs::write(&config, &invalid).unwrap();
-    let candidate: ratatoskr_core::Settings = toml::from_str(&invalid).unwrap();
-    assert!(candidate.validate().is_err());
-    assert!(ratatoskr_core::save_local_configuration(&config, &candidate, &local.hash).is_err());
-    assert_eq!(fs::read_to_string(&config).unwrap(), invalid);
+    assert!(local.settings.alert.is_none());
+    let mut candidate = local.settings.clone();
+    candidate.updates.time = "03:15".into();
+    let reconcile = |candidate: &ratatoskr_core::Settings| {
+        ratatoskr_core::reconcile_local_configuration(&config, candidate, &local.hash)
+    };
+    assert_eq!(reconcile(&candidate).unwrap().hash, local.hash);
+    ratatoskr_core::save_local_configuration(&config, &candidate, &local.hash).unwrap();
+    let landed = reconcile(&candidate).unwrap();
+    assert_ne!(landed.hash, local.hash);
+    assert_eq!(landed.settings.updates.time, "03:15");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("03:15", "04:30")).unwrap();
+    assert!(
+        reconcile(&candidate)
+            .err()
+            .expect("a conflict")
+            .to_string()
+            .contains("Local configuration changed")
+    );
 }
 
 #[test]

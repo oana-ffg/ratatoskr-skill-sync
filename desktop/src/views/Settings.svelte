@@ -3,7 +3,6 @@
   import { onMount, untrack } from "svelte";
   import {
     api,
-    sameData,
     type Snapshot,
     type LocalSettings,
     type SecretReference,
@@ -32,11 +31,15 @@
   // keeps its own saved baseline.
   let savedConfig = $state("");
   let configHash = $state("");
-  // A configuration save whose outcome is unknown: the hash it replaced and
-  // the candidate sent, serialized. The file may hold it although the
-  // baseline does not, so the form stays unsaved until the next save
-  // reconciles it.
-  let attempt = $state.raw<{ hash: string; settings: string } | null>(null);
+  // A configuration save whose outcome is unknown: the hash it replaced, the
+  // candidate sent and the form it was sent from, serialized. The file may
+  // hold it although the baseline does not, so the form stays unsaved until
+  // the next save reconciles it.
+  let attempt = $state.raw<{
+    hash: string;
+    candidate: string;
+    form: string;
+  } | null>(null);
   let login = $state(false);
   let savedLogin = $state(false);
   let message = $state("");
@@ -178,17 +181,21 @@
     savedConfig = JSON.stringify(form);
     attempt = null;
   }
-  // If the file holds what an unknown save sent, that save landed: adopt it
-  // as the baseline and base further edits on its hash, leaving the form as
-  // edited. If it still holds the old content, nothing landed. Anything else
-  // is left to the backend to report as a conflict.
+  // The backend compares an unknown save with the file: it returns the file
+  // if the save landed or nothing did, which becomes the baseline that
+  // further edits are based on, and reports a conflict if anyone else changed
+  // it since.
   async function reconcile() {
     if (!attempt) return;
-    const fresh = await readConfig();
-    if (sameData(fresh.settings, JSON.parse(attempt.settings))) {
-      configHash = fresh.hash;
-      savedConfig = JSON.stringify(formOf(fresh.settings));
-    } else if (fresh.hash !== attempt.hash) return;
+    const fresh = await api.command<LocalConfig>("reconcile_local_settings", {
+      candidate: JSON.parse(attempt.candidate),
+      expectedHash: attempt.hash,
+    });
+    // It landed and the form still holds what it sent: nothing is left to do.
+    if (fresh.hash !== attempt.hash && config === attempt.form)
+      return applyConfig(fresh);
+    configHash = fresh.hash;
+    savedConfig = JSON.stringify(formOf(fresh.settings));
     attempt = null;
   }
   function readConfig() {
@@ -203,7 +210,7 @@
     try {
       await reconcile();
       if (config !== savedConfig) {
-        settings.alert =
+        const alert: LocalSettings["alert"] =
           alertKind === "pushover"
             ? { kind: "pushover", token, user }
             : alertKind === "ntfy"
@@ -215,11 +222,20 @@
               : alertKind === "system"
                 ? { kind: "system" }
                 : null;
-        settings.alert_command = alertKind === "custom" ? command : [];
-        attempt = { hash: configHash, settings: JSON.stringify(settings) };
+        // Built apart from the form, which keeps its fields as edited.
+        const candidate = $state.snapshot({
+          ...settings,
+          alert,
+          alert_command: alertKind === "custom" ? command : [],
+        });
+        attempt = {
+          hash: configHash,
+          candidate: JSON.stringify(candidate),
+          form: config,
+        };
         onupdate(
           await api.command<Snapshot>("save_local_settings", {
-            candidate: settings,
+            candidate,
             expectedHash: configHash,
           }),
         );

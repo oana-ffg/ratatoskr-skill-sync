@@ -320,6 +320,12 @@ export const api = {
     }),
   source: (file: string) =>
     invoke<StructuredSource>("read_structured_source", { file }),
+  reconcileSource: (file: string, hash: string, values: Table) =>
+    invoke<StructuredSource>("reconcile_structured_source", {
+      file,
+      hash,
+      values,
+    }),
   saveSource: (source: StructuredSource) =>
     command<Snapshot>(
       "save_structured_source",
@@ -377,22 +383,6 @@ export function errorText(error: unknown): string {
 export function isSourceChangedError(error: unknown): boolean {
   return /(?:Source|Local configuration) changed; reload before (?:saving|renaming)|Source changed since opening the editor/i.test(
     errorText(error),
-  );
-}
-/** Whether two JSON values are equal regardless of object key order. Tables
- * read back from TOML have sorted keys, while edited form values keep the
- * order in which fields were added. */
-export function sameData(a: unknown, b: unknown): boolean {
-  return JSON.stringify(sortKeys(a)) === JSON.stringify(sortKeys(b));
-}
-function sortKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (!value || typeof value !== "object") return value;
-  const table = value as Record<string, unknown>;
-  return Object.fromEntries(
-    Object.keys(table)
-      .sort()
-      .map((key) => [key, sortKeys(table[key])]),
   );
 }
 export function relativeTime(seconds: number | null | undefined): string {

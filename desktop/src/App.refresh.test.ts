@@ -10,6 +10,7 @@ import type {
   ApplyReply,
   SourceDocument,
   StructuredSource,
+  Table,
 } from "./api";
 const native = vi.hoisted(() => ({
   close: new Set<(event: { preventDefault: () => void }) => void>(),
@@ -558,9 +559,26 @@ test("clean Agents & machines auto-reloads on workspace refresh", async () => {
   await waitFor(() => expect(homeField).toHaveValue("/synced-home"));
 });
 
+// Data as the backend compares it: TOML tables have no key order.
+function canonical(value: unknown): string {
+  const sorted = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(sorted)
+      : value && typeof value === "object"
+        ? Object.fromEntries(
+            Object.keys(value)
+              .sort()
+              .map((key) => [
+                key,
+                sorted((value as Record<string, unknown>)[key]),
+              ]),
+          )
+        : value;
+  return JSON.stringify(sorted(value));
+}
+
 // Structured sources as the backend stores them: each save is checked against
-// the hash it replaces, and a retry of a save that already landed is accepted
-// without writing.
+// the hash it replaces, and an unconfirmed save reconciles against the file.
 function mockStructuredSources() {
   const disk = new Map<string, Omit<StructuredSource, "file">>();
   const writes: { file: string; hash: string }[] = [];
@@ -595,7 +613,6 @@ function mockStructuredSources() {
         // IPC args arrive as Svelte state proxies, which structuredClone rejects.
         const values = JSON.stringify(source.values);
         const stored = disk.get(source.file);
-        if (stored && values === JSON.stringify(stored.values)) return current;
         if (source.hash !== stored?.hash)
           throw new Error("Source changed; reload before saving");
         const rejection = faults.reject(source.file);
@@ -609,6 +626,16 @@ function mockStructuredSources() {
           failRead = source.file;
         }
         return current;
+      }
+      if (cmd === "reconcile_structured_source") {
+        const { file, hash, values } = args as unknown as StructuredSource;
+        const stored = disk.get(file)!;
+        if (
+          hash !== stored.hash &&
+          canonical(values) !== canonical(stored.values)
+        )
+          throw new Error("Source changed; reload before saving");
+        return structuredClone({ file, ...stored });
       }
       if (cmd === "startup_update" || cmd === "set_desktop_busy") return false;
       return fixtureIPC(cmd, args as Record<string, unknown>);
@@ -734,7 +761,39 @@ test("Agents edit reverted after an unconfirmed save stays unsaved and is writte
   });
 });
 
+test("Agents edit reverted after an unconfirmed save that was then changed elsewhere reports a conflict", async () => {
+  const { disk, writes, faults } = mockStructuredSources();
+  faults.failReadAfterWrite = "harnesses.toml";
+  const { skillsFolder } = await openAgents();
+  const original = (skillsFolder as HTMLInputElement).value;
+
+  await fireEvent.input(skillsFolder, { target: { value: "agent-skills" } });
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read harnesses.toml",
+  );
+
+  // Someone else changes the file; the form is reverted to the old baseline.
+  const changed = structuredClone(disk.get("harnesses.toml")!);
+  (changed.values.claude as Table).skills_dir = "elsewhere";
+  disk.set("harnesses.toml", { ...changed, hash: "external" });
+  await fireEvent.input(skillsFolder, { target: { value: original } });
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Source changed; reload before saving",
+  );
+  expect(
+    screen.getByRole("button", { name: "Discard & reload" }),
+  ).toBeInTheDocument();
+  expect(writes).toHaveLength(1);
+  expect(disk.get("harnesses.toml")!.hash).toBe("external");
+  expect(skillsFolder).toHaveValue(original);
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+});
+
 // The local configuration as the backend stores it; see mockStructuredSources.
+// Like the backend, it omits an unset alert.
 function mockLocalSettings() {
   let local = {
     settings: structuredClone(fixture.local_settings),
@@ -760,17 +819,27 @@ function mockLocalSettings() {
           expectedHash: string;
         };
         expectedHashes.push(expectedHash);
-        const settings = JSON.stringify(candidate);
-        if (settings === JSON.stringify(local.settings)) return current;
         if (expectedHash !== local.hash)
           throw new Error("Local configuration changed; reload before saving");
         local = {
-          settings: JSON.parse(settings),
+          settings: stored(candidate),
           hash: `config-v${Number(local.hash.slice(8)) + 1}`,
         };
         failRead = faults.readAfterWrite;
         faults.readAfterWrite = false;
         return current;
+      }
+      if (cmd === "reconcile_local_settings") {
+        const { candidate, expectedHash } = args as {
+          candidate: typeof local.settings;
+          expectedHash: string;
+        };
+        if (
+          expectedHash !== local.hash &&
+          canonical(stored(candidate)) !== canonical(local.settings)
+        )
+          throw new Error("Local configuration changed; reload before saving");
+        return structuredClone(local);
       }
       if (cmd === "login_enabled") return login;
       if (cmd === "set_login_enabled") {
@@ -783,8 +852,16 @@ function mockLocalSettings() {
     },
     { shouldMockEvents: true },
   );
+  function stored(candidate: typeof local.settings) {
+    const settings = structuredClone(candidate);
+    if (settings.alert === null) delete settings.alert;
+    return settings;
+  }
   return {
     local: () => local,
+    setLocal: (next: typeof local) => {
+      local = next;
+    },
     login: () => login,
     expectedHashes,
     faults,
@@ -896,6 +973,36 @@ test("Settings edit reverted after an unconfirmed save stays unsaved and is writ
     hash: "config-v3",
     settings: { updates: { automatic: true } },
   });
+});
+
+test("Settings edit reverted after an unconfirmed save that was then changed elsewhere reports a conflict", async () => {
+  const backend = mockLocalSettings();
+  backend.faults.readAfterWrite = true;
+  const { autoCheck } = await openSettings();
+
+  await fireEvent.click(autoCheck);
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Cannot read the local configuration",
+  );
+
+  // Someone else changes the file; the form is reverted to the old baseline.
+  const changed = structuredClone(backend.local());
+  changed.settings.updates.time = "05:45";
+  backend.setLocal({ ...changed, hash: "config-external" });
+  await fireEvent.click(autoCheck);
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+  await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Local configuration changed; reload before saving",
+  );
+  expect(
+    screen.getByRole("button", { name: "Discard & reload" }),
+  ).toBeInTheDocument();
+  expect(backend.expectedHashes).toEqual(["config-v1"]);
+  expect(backend.local().hash).toBe("config-external");
+  expect(autoCheck).toBeChecked();
+  expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
 });
 
 test("in-flight clean reload never overwrites an edit started before IPC returns", async () => {

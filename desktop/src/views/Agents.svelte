@@ -4,7 +4,6 @@
     api,
     agentName,
     title,
-    sameData,
     type Snapshot,
     type StructuredSource,
     type Table,
@@ -134,9 +133,9 @@
     try {
       const pending = unsaved;
       for (const source of pending) {
-        await reconcile(source);
-        if (JSON.stringify(source) !== saved?.[source.file])
-          await write(source);
+        const current = await reconcile(source);
+        if (JSON.stringify(current) !== saved?.[current.file])
+          await write(current);
       }
       await load();
     } finally {
@@ -156,25 +155,38 @@
       },
     };
     onupdate(await api.saveSource(source));
-    const fresh = await api.source(source.file);
+    adopt(await api.source(source.file));
+    settle(source.file);
+  }
+  // The backend compares an unknown save with the file: it returns the file
+  // if the save landed or nothing did, which becomes the baseline that
+  // further edits are based on, and reports a conflict if anyone else changed
+  // it since. Returns the source to save from here.
+  async function reconcile(source: StructuredSource) {
+    const attempt = attempts[source.file];
+    if (!attempt) return source;
+    const fresh = await api.reconcileSource(
+      source.file,
+      attempt.hash,
+      JSON.parse(attempt.values),
+    );
+    settle(fresh.file);
+    // It landed and the form still holds what it sent: nothing is left to do.
+    if (
+      fresh.hash !== attempt.hash &&
+      JSON.stringify(source.values) === attempt.values
+    )
+      return adopt(fresh);
+    saved = { ...saved, [fresh.file]: JSON.stringify(fresh) };
+    source.hash = fresh.hash;
+    return source;
+  }
+  // Shows `fresh` as read from disk and takes it as its file's baseline.
+  function adopt(fresh: StructuredSource) {
     if (fresh.file === agents?.file) agents = fresh;
     else profiles = profiles.map((p) => (p.file === fresh.file ? fresh : p));
     saved = { ...saved, [fresh.file]: JSON.stringify(fresh) };
-    settle(fresh.file);
-  }
-  // If the file holds what an unknown save sent, that save landed: adopt the
-  // file as the baseline and base further edits on its hash. If it still
-  // holds the old content, nothing landed. Anything else is left to the
-  // backend to report as a conflict.
-  async function reconcile(source: StructuredSource) {
-    const attempt = attempts[source.file];
-    if (!attempt) return;
-    const fresh = await api.source(source.file);
-    if (sameData(fresh.values, JSON.parse(attempt.values))) {
-      saved = { ...saved, [fresh.file]: JSON.stringify(fresh) };
-      source.hash = fresh.hash;
-    } else if (fresh.hash !== attempt.hash) return;
-    settle(fresh.file);
+    return fresh;
   }
   function settle(file: string) {
     attempts = Object.fromEntries(

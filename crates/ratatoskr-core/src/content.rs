@@ -84,17 +84,6 @@ pub fn write_source_file(
     text: &str,
     expected_hash: &str,
 ) -> Result<()> {
-    let current = read_source_file(settings, file)?;
-    ensure!(
-        current.hash == expected_hash,
-        "Source changed since opening the editor"
-    );
-    validate_source_file(settings, file, text)?;
-    atomic_write(&settings.source.join(config_file(file)?), text.as_bytes())
-}
-
-/// The checks `write_source_file` makes before writing `text` to `file`.
-pub(crate) fn validate_source_file(settings: &Settings, file: &str, text: &str) -> Result<()> {
     let path = config_file(file)?;
     // This save only validates the current machine; instructions need every profile.
     ensure!(
@@ -104,9 +93,15 @@ pub(crate) fn validate_source_file(settings: &Settings, file: &str, text: &str) 
     if path.extension().is_some_and(|x| x == "toml") {
         let _: toml::Table = toml::from_str(text)?;
     }
+    let current = read_source_file(settings, file)?;
+    ensure!(
+        current.hash == expected_hash,
+        "Source changed since opening the editor"
+    );
     let (_temp, candidate) = draft_workspace(settings, &settings.source)?;
     write_scratch(&candidate.source.join(&path), text.as_bytes())?;
-    validate_sources(&candidate)
+    validate_sources(&candidate)?;
+    atomic_write(&settings.source.join(path), text.as_bytes())
 }
 
 pub(crate) fn source(settings: &Settings, project: Option<&Path>) -> Result<PathBuf> {

@@ -116,17 +116,30 @@ pub fn save_structured_source(
     values: toml::Table,
 ) -> Result<()> {
     let current = crate::read_source_file(settings, file)?;
+    ensure!(current.hash == hash, "Source changed; reload before saving");
     let before: toml::Table = toml::from_str(&current.text)?;
     let text = edit_toml_values(&current.text, &before, &values)?;
-    // A save can land and still be reported as failed (e.g. a failed refresh
-    // afterwards), so its retry carries the hash it replaced. Accept it without
-    // writing when the file already holds exactly these values, provided a
-    // write would pass the same checks; any other difference is a conflict.
-    if text == current.text {
-        return crate::content::validate_source_file(settings, file, &text);
-    }
-    ensure!(current.hash == hash, "Source changed; reload before saving");
     crate::write_source_file(settings, file, &text, hash)
+}
+
+/// Reads `file` after a save of `values` over the content `hash` identifies
+/// ended without confirming whether it landed (e.g. a failed refresh after
+/// the write). The file must hold that content (it did not land) or exactly
+/// `values` (it did); anything else means it changed since, a conflict. The
+/// comparison is made here on the parsed TOML, not on the JSON the editor
+/// holds, which cannot represent every TOML value exactly.
+pub fn reconcile_structured_source(
+    settings: &Settings,
+    file: &str,
+    hash: &str,
+    values: &toml::Table,
+) -> Result<StructuredSource> {
+    let source = structured_source(settings, file)?;
+    ensure!(
+        source.hash == hash || source.values == *values,
+        "Source changed; reload before saving"
+    );
+    Ok(source)
 }
 
 fn edit_toml_values(source: &str, before: &toml::Table, after: &toml::Table) -> Result<String> {
@@ -165,10 +178,12 @@ pub struct LocalConfiguration {
 }
 pub fn local_configuration(path: &Path) -> Result<LocalConfiguration> {
     no_symlinks(path)?;
-    // Parse and hash the same bytes, so an external edit cannot pair these
-    // settings with a newer hash.
-    let text = fs::read_to_string(path)?;
-    let settings: Settings = toml::from_str(&text)?;
+    parse_local_configuration(&fs::read_to_string(path)?)
+}
+/// Parse and hash the same bytes, so an external edit cannot pair these
+/// settings with a newer hash.
+fn parse_local_configuration(text: &str) -> Result<LocalConfiguration> {
+    let settings: Settings = toml::from_str(text)?;
     settings.validate()?;
     Ok(LocalConfiguration {
         settings,
@@ -182,14 +197,11 @@ pub fn save_local_configuration(
 ) -> Result<()> {
     no_symlinks(path)?;
     let text = fs::read_to_string(path)?;
-    let (current, edited) = edit_local_configuration(&text, candidate)?;
-    // Accept a retry of a save that already landed without writing, after the
-    // same checks; see save_structured_source.
-    let unchanged = edited == text;
     ensure!(
-        unchanged || crate::content::hash(text.as_bytes()) == expected_hash,
+        crate::content::hash(text.as_bytes()) == expected_hash,
         "Local configuration changed; reload before saving"
     );
+    let (current, edited) = edit_local_configuration(&text, candidate)?;
     ensure!(
         candidate.source == current.source
             && candidate.machine == current.machine
@@ -198,10 +210,25 @@ pub fn save_local_configuration(
         "Use workspace/project actions to change locations"
     );
     candidate.validate()?;
-    if !unchanged {
-        atomic_write(path, edited.as_bytes())?;
-    }
-    Ok(())
+    atomic_write(path, edited.as_bytes())
+}
+/// Reads the local configuration after a save of `candidate` over the content
+/// `expected_hash` identifies ended without confirming whether it landed; see
+/// reconcile_structured_source. Holding `candidate` means a save of it would
+/// leave the file unchanged, so settings the file omits as defaults match.
+pub fn reconcile_local_configuration(
+    path: &Path,
+    candidate: &Settings,
+    expected_hash: &str,
+) -> Result<LocalConfiguration> {
+    no_symlinks(path)?;
+    let text = fs::read_to_string(path)?;
+    let local = parse_local_configuration(&text)?;
+    ensure!(
+        local.hash == expected_hash || edit_local_configuration(&text, candidate)?.1 == text,
+        "Local configuration changed; reload before saving"
+    );
+    Ok(local)
 }
 /// The parsed current settings and `text` patched to hold `candidate`.
 fn edit_local_configuration(text: &str, candidate: &Settings) -> Result<(Settings, String)> {
