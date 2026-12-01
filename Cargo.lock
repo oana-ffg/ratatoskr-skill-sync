@@ -3509,6 +3509,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dunce",
+ "libc",
  "ratatoskr-core",
  "reqwest 0.13.5",
  "serde",

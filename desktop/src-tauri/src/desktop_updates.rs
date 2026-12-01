@@ -40,6 +40,19 @@ impl UpdateContext {
         &self.updates
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pending_desktop_update(&self) -> Option<String> {
+        core::updates::pending_desktop_update(self.workspace.as_ref()?, env!("CARGO_PKG_VERSION"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clear_pending_desktop_update(&self, expected: &str) -> Result<()> {
+        if let Some(settings) = &self.workspace {
+            core::updates::clear_pending_desktop_update(settings, expected)?;
+        }
+        Ok(())
+    }
+
     fn state(&self) -> Result<DesktopUpdateState> {
         let state = DesktopUpdateState::load(&self.state_path)?;
         if !self.state_path.try_exists()?
@@ -213,8 +226,18 @@ pub(crate) fn automatic_update_with<U>(
 #[derive(Serialize)]
 pub(crate) struct DesktopUpdateResult {
     message: String,
-    available: bool,
-    installed: bool,
+    pub(crate) available: bool,
+    pub(crate) installed: bool,
+}
+
+impl DesktopUpdateResult {
+    pub(crate) fn installed() -> Self {
+        Self {
+            message: "Signed desktop update installed. Restart to use it.".into(),
+            available: false,
+            installed: true,
+        }
+    }
 }
 
 pub(crate) fn manual_update_with<U>(
@@ -241,11 +264,7 @@ pub(crate) fn manual_update_with<U>(
             })?;
             install_update(update)?;
             state.record_available(&context.state_path, false)?;
-            Ok(DesktopUpdateResult {
-                message: "Signed desktop update installed. Restart to use it.".into(),
-                available: false,
-                installed: true,
-            })
+            Ok(DesktopUpdateResult::installed())
         }
         Some(update) => Ok(DesktopUpdateResult {
             message: format!("Desktop update available: {}", version(&update)),

@@ -50,6 +50,8 @@ pub(crate) struct Snapshot {
     helper_error: Option<String>,
     #[cfg(target_os = "macos")]
     schedule_installed: bool,
+    #[cfg(target_os = "macos")]
+    desktop_restart_pending: bool,
     jobs: core::JobStatus,
     presets: Vec<core::AgentPreset>,
     preview_targets: Vec<core::PreviewTarget>,
@@ -157,6 +159,8 @@ fn snapshot_with(current: Option<Plan>) -> Reply<Snapshot> {
         helper_error: helper.err().map(|e| format!("{e:#}")),
         #[cfg(target_os = "macos")]
         schedule_installed: core::schedule_installed(&settings).map_err(|e| format!("{e:#}"))?,
+        #[cfg(target_os = "macos")]
+        desktop_restart_pending: installed_update().is_some(),
         jobs: core::job_status(&settings).map_err(|e| format!("{e:#}"))?,
         presets: core::agent_presets(),
         preview_targets,

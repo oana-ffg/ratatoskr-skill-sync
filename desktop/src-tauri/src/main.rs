@@ -13,7 +13,7 @@ mod window_lifecycle;
 compile_error!("e2e-webdriver lets any local process drive the app; use it only in debug builds");
 
 fn main() {
-    match instance::claim() {
+    match instance::claim(true) {
         Ok(true) => (),
         // Windows forwards a second launch to the tray app through single-instance.
         #[cfg(any(windows, target_os = "macos"))]
@@ -41,18 +41,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_notification::init());
     #[cfg(target_os = "macos")]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
-        if !args.iter().any(|arg| arg == "--background") {
-            let handle = app.clone();
-            if let Err(error) = app.run_on_main_thread(move || {
-                if let Err(error) = window_lifecycle::open(&handle) {
-                    window_lifecycle::report(&handle, error);
-                }
-            }) {
-                window_lifecycle::report(app, error.into());
-            }
-        }
-    }));
+    let builder = builder.plugin(window_lifecycle::single_instance_plugin());
     #[cfg(feature = "e2e-webdriver")]
     let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
     let autostart = tauri_plugin_autostart::Builder::new();
@@ -164,6 +153,11 @@ fn main() {
                 tauri::RunEvent::ExitRequested { api, .. } if window_lifecycle::installing() => {
                     api.prevent_exit()
                 }
+                tauri::RunEvent::WindowEvent {
+                    label,
+                    event: tauri::WindowEvent::Focused(focused),
+                    ..
+                } if label == "main" => update_scheduler::focus_changed(app, focused),
                 tauri::RunEvent::WindowEvent {
                     label,
                     event: tauri::WindowEvent::Destroyed,

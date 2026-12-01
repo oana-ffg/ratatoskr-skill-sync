@@ -1,12 +1,12 @@
 //! A macOS window is interactive; background updates never construct a webview.
 use super::{background_argument, launch_mode_path, main_window, show};
 use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{Emitter, Manager};
 
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
-/// Held from bundle installation until the restart or failure path completes.
 /// ExitRequested must not interrupt the updater between bundle rename and move.
 pub(crate) struct InstallGuard;
 impl InstallGuard {
@@ -22,6 +22,107 @@ impl Drop for InstallGuard {
 }
 pub(crate) fn installing() -> bool {
     INSTALLING.load(Ordering::Acquire)
+}
+
+/// Stage the verified archive with Tauri's installer, then swap the installed
+/// bundle without invoking Tauri's administrator-prompt fallback on that path.
+pub(crate) struct IdleInstallTarget {
+    bundle: PathBuf,
+    staging_dir: PathBuf,
+}
+
+fn macos_bundle(exe: &Path) -> Option<&Path> {
+    let macos = exe.parent()?;
+    let bundle = macos.parent()?.parent()?;
+    (macos.ends_with("Contents/MacOS") && bundle.extension().is_some_and(|ext| ext == "app"))
+        .then_some(bundle)
+}
+
+impl IdleInstallTarget {
+    pub(crate) fn for_current_app() -> Result<Option<Self>> {
+        let exe = std::env::current_exe()?;
+        // Outside a bundle, Tauri would target the executable's parent directory.
+        let Some(bundle) = macos_bundle(&exe) else {
+            return Ok(None);
+        };
+        let parent = bundle.parent().context("App bundle has no parent")?;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let staging_dir = parent.join(format!(
+            ".ratatoskr-update-{}-{}",
+            std::process::id(),
+            stamp.as_nanos()
+        ));
+        Ok(Some(Self {
+            bundle: bundle.to_owned(),
+            staging_dir,
+        }))
+    }
+
+    fn staged_bundle(&self) -> PathBuf {
+        self.staging_dir.join("Ratatoskr.app")
+    }
+
+    pub(crate) fn staged_executable(&self) -> PathBuf {
+        self.staged_bundle()
+            .join("Contents/MacOS/ratatoskr-desktop")
+    }
+
+    pub(crate) fn install(
+        &self,
+        app: &tauri::AppHandle,
+        update: &tauri_plugin_updater::Update,
+        bytes: Vec<u8>,
+    ) -> Result<bool> {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        let Some(_installing) = while_idle(app, false, |_| Ok(InstallGuard::acquire()))? else {
+            return Ok(false);
+        };
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&self.staging_dir)
+            .context("Create private staging directory for unattended update")?;
+        let result = (|| {
+            let staged = self.staged_bundle();
+            fs::create_dir(&staged)?;
+            update.install(bytes)?;
+            let installed = self.bundle.clone();
+            // Keep the focus check and the single atomic rename in one native
+            // event. The download, extraction, and cleanup run on the worker.
+            if while_idle(app, false, move |_| {
+                exchange_bundles(&staged, &installed)
+                    .context("Replace the app bundle without elevation")
+            })?
+            .is_none()
+            {
+                return Ok(false);
+            }
+            // Record the swap before cleaning the old bundle. Restart intent is
+            // written only when the hidden relaunch is about to happen.
+            crate::commands::mark_installed_update(&update.version, true);
+            Ok(true)
+        })();
+        if let Err(cleanup) = fs::remove_dir_all(&self.staging_dir) {
+            let cleanup = format!("Remove update staging directory: {cleanup}");
+            return match result {
+                Ok(_) => Err(anyhow::anyhow!(cleanup)),
+                Err(error) => Err(anyhow::anyhow!("{error:#}; {cleanup}")),
+            };
+        }
+        result
+    }
+}
+
+fn exchange_bundles(staged: &Path, installed: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let staged = CString::new(staged.as_os_str().as_bytes())?;
+    let installed = CString::new(installed.as_os_str().as_bytes())?;
+    // Both paths are NUL-terminated and remain alive for the atomic swap.
+    let status =
+        unsafe { libc::renamex_np(staged.as_ptr(), installed.as_ptr(), libc::RENAME_SWAP) };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 pub(crate) fn launching_hidden() -> bool {
     match launch_mode_path()
@@ -52,6 +153,44 @@ pub(crate) fn restart(app: &tauri::AppHandle) -> ! {
     crate::instance::release();
     app.restart()
 }
+
+pub(crate) fn single_instance_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri_plugin_single_instance::init(|app, args, _| {
+        if !args.iter().any(|arg| arg == "--background") {
+            let handle = app.clone();
+            if let Err(error) = app.run_on_main_thread(move || {
+                if let Err(error) = open(&handle) {
+                    report(&handle, error);
+                }
+            }) {
+                report(app, error.into());
+            }
+        }
+    })
+}
+
+fn restart_hidden(app: &tauri::AppHandle) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    prepare_quiet_restart(app)?;
+    tauri_plugin_single_instance::destroy(app);
+    crate::instance::release();
+    if let Err(error) = ratatoskr_core::updates::start_desktop_hidden(&exe) {
+        if let Err(recovery) = crate::instance::claim(false).and_then(|claimed| {
+            anyhow::ensure!(claimed, "Another process claimed the desktop instance");
+            Ok(app.plugin(single_instance_plugin())?)
+        }) {
+            anyhow::bail!(
+                "Restart after update: {error:#}; restore desktop instance: {recovery:#}"
+            );
+        }
+        return Err(error.context("Restart after update"));
+    }
+    INSTALLING.store(false, Ordering::Release);
+    // The predecessor's plugin Exit event would unlink the successor's socket.
+    app.cleanup_before_exit();
+    std::process::exit(0);
+}
+
 pub(crate) fn quiet_restart(app: &tauri::AppHandle) -> Result<()> {
     // Reopen can arrive while a signed download or bundle replacement is running.
     // Make the final restart decision on the main thread, after queued Reopens.
@@ -62,21 +201,7 @@ pub(crate) fn quiet_restart(app: &tauri::AppHandle) -> Result<()> {
                 prepare_restart(&handle)?;
                 restart(&handle);
             }
-            prepare_quiet_restart(&handle)?;
-            tauri_plugin_single_instance::destroy(&handle);
-            crate::instance::release();
-            if let Err(error) =
-                ratatoskr_core::updates::start_desktop_hidden(&std::env::current_exe()?)
-            {
-                crate::instance::claim()
-                    .context("Reclaim desktop instance after restart failure")?;
-                return Err(error.context("Restart after update"));
-            }
-            INSTALLING.store(false, Ordering::Release);
-            // Do not deliver the predecessor's plugin Exit event after spawning:
-            // it would unlink the successor's newly claimed single-instance socket.
-            handle.cleanup_before_exit();
-            std::process::exit(0);
+            restart_hidden(&handle)
         })();
         if let Err(error) = result {
             INSTALLING.store(false, Ordering::Release);
@@ -97,7 +222,51 @@ pub(crate) fn quiet_restart(app: &tauri::AppHandle) -> Result<()> {
     Ok(())
 }
 
+/// Called from a worker. Make the commit decision after native focus events,
+/// including Reopen, and confirm the OS's current focus before proceeding.
+fn while_idle<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    allow_headless: bool,
+    action: impl FnOnce(&tauri::AppHandle) -> Result<T> + Send + 'static,
+) -> Result<Option<T>> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let result = (|| {
+            let eligible = match handle.get_webview_window("main") {
+                Some(window) => {
+                    crate::update_scheduler::window_idle(&handle) && !window.is_focused()?
+                }
+                None => allow_headless,
+            };
+            if eligible {
+                return action(&handle).map(Some);
+            }
+            Ok(None)
+        })();
+        if send.send(result).is_err() {
+            eprintln!("Ratatoskr: idle update worker stopped before the main thread responded");
+        }
+    })?;
+    receive
+        .recv()
+        .context("Wait for the idle update decision")?
+}
+
+pub(crate) fn quiet_restart_if_idle(app: &tauri::AppHandle) -> Result<()> {
+    while_idle(app, true, |handle| {
+        restart_hidden(handle).or_else(|error| {
+            if let Err(clear) = cancel_restart(handle) {
+                anyhow::bail!("{error:#}; clearing restart intent: {clear:#}");
+            }
+            Err(error)
+        })
+    })?;
+    Ok(())
+}
+
 pub(crate) fn open(app: &tauri::AppHandle) -> Result<()> {
+    crate::update_scheduler::focus_changed(app, true);
     app.set_activation_policy(tauri::ActivationPolicy::Regular)?;
     show(&main_window(app)?)
 }
@@ -169,6 +338,55 @@ pub(crate) fn report(app: &tauri::AppHandle, error: anyhow::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_packaged_executable_can_be_an_idle_install_target() {
+        assert_eq!(
+            macos_bundle(Path::new(
+                "/Applications/Ratatoskr.app/Contents/MacOS/ratatoskr-desktop"
+            )),
+            Some(Path::new("/Applications/Ratatoskr.app"))
+        );
+        assert_eq!(
+            macos_bundle(Path::new("/checkout/target/debug/ratatoskr-desktop")),
+            None
+        );
+        assert_eq!(
+            macos_bundle(Path::new("/checkout/Contents/MacOS/ratatoskr-desktop")),
+            None
+        );
+    }
+
+    #[test]
+    fn idle_update_swap_keeps_the_previous_bundle_at_the_staging_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join("staged.app");
+        let installed = temp.path().join("installed.app");
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::create_dir(&installed).unwrap();
+        std::fs::write(staged.join("version"), "new").unwrap();
+        std::fs::write(installed.join("version"), "old").unwrap();
+        if let Err(error) = exchange_bundles(&staged, &installed) {
+            // Some filesystems (including HFS+) do not support swap. The idle
+            // path must preserve the installed app on them.
+            assert!(matches!(
+                error.raw_os_error(),
+                Some(libc::ENOTSUP | libc::EOPNOTSUPP)
+            ));
+            assert_eq!(
+                std::fs::read_to_string(installed.join("version")).unwrap(),
+                "old"
+            );
+            return;
+        }
+        assert_eq!(
+            std::fs::read_to_string(installed.join("version")).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            std::fs::read_to_string(staged.join("version")).unwrap(),
+            "old"
+        );
+    }
     #[test]
     fn background_has_no_window_and_installation_alone_prevents_exit() {
         let config: serde_json::Value =
