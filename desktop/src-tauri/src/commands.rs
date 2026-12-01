@@ -1,9 +1,11 @@
 mod editing;
+mod reports;
 mod updates;
 pub(crate) use editing::*;
 use ratatoskr_core::{
     self as core, DesktopSourceEdit as Edit, Plan, Settings, SkillDocument, SkillEntry,
 };
+pub(crate) use reports::*;
 use serde::Serialize;
 use std::cell::RefCell;
 use std::{

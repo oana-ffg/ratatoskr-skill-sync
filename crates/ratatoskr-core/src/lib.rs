@@ -56,7 +56,9 @@ pub use git::{
     ContentStatus, ProjectStatus, add_project, content_status, project_status, push_content,
     push_content_with_progress, remove_project, sync,
 };
-pub use jobs::{JobRun, JobStatus, detect_helper, job_log, job_status};
+pub use jobs::{
+    JobRun, JobStatus, SyncActivity, detect_helper, job_log, job_status, recent_sync_activity,
+};
 pub use presets::{
     AgentPreset, AgentTarget, add_agent_target, agent_presets, preview_agent_target,
 };

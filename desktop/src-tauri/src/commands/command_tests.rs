@@ -10,6 +10,8 @@ const ALLOWED_ON_MAIN_THREAD: &[&str] = &[
     "editor_view",
     "edit_skill_draft",
     "different_preview_lines",
+    "report_context",
+    "cancel_issue_report",
 ];
 
 /// Each command's name, its signature line, and its whole declaration.
@@ -18,6 +20,8 @@ fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         include_str!("../commands.rs"),
         "\n",
         include_str!("editing.rs"),
+        "\n",
+        include_str!("reports.rs"),
         "\n",
         include_str!("updates.rs")
     )

@@ -6,12 +6,14 @@
     onclose,
     wide = false,
     showError = true,
+    closeDisabled = false,
   }: {
     title: string;
     children: Snippet;
     onclose: () => void;
     wide?: boolean;
     showError?: boolean | ((message: string) => boolean);
+    closeDisabled?: boolean;
   } = $props();
   const errors = getContext<{ message: () => string } | undefined>(
     "ratatoskr-errors",
@@ -39,14 +41,17 @@
   class:wide
   oncancel={(e) => {
     e.preventDefault();
-    onclose();
+    if (!closeDisabled) onclose();
   }}
   aria-label={title}
 >
   <header class="dialog-heading">
     <h2>{title}</h2>
-    <button class="icon-button" aria-label="Close dialog" onclick={onclose}
-      >×</button
+    <button
+      class="icon-button"
+      aria-label="Close dialog"
+      disabled={closeDisabled}
+      onclick={onclose}>×</button
     >
   </header>
   {@render children()}

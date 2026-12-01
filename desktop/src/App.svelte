@@ -33,6 +33,7 @@
   import Activity from "./views/Activity.svelte";
   import Settings from "./views/Settings.svelte";
   import Dialog from "./components/Dialog.svelte";
+  import ReportIssue from "./components/ReportIssue.svelte";
   type Screen =
     | "Skills"
     | "Global instructions"
@@ -82,6 +83,8 @@
   setContext("ratatoskr-errors", { message: () => error });
   let pending = $state<(() => void) | null>(null);
   let closeAfterDiscard = $state(false);
+  let reportOpen = $state(false);
+  let reportBusy = $state(false);
   let editor = $state<SkillEditor>();
   let instructions = $state<Instructions>();
   let agents = $state<Agents>();
@@ -294,7 +297,7 @@
   $effect(() => {
     if (isTauri() && ready)
       void api
-        .command("set_desktop_busy", { busy: protectedState() })
+        .command("set_desktop_busy", { busy: protectedState() || reportBusy })
         .catch(fail);
   });
   onMount(() => {
@@ -482,6 +485,7 @@
             : screen}</span
         >{#if skill}<span>›</span><strong>{skill.name}</strong>{/if}
       </div>
+      <button onclick={() => (reportOpen = true)}>Report Issue</button>
       <div class="top-actions">
         <div class="save-buttons">
           {#if restartPending || pendingUpdate}
@@ -713,6 +717,10 @@
     </main>
   </div>
 </div>
+<ReportIssue
+  bind:open={reportOpen}
+  onbusychange={(busy) => (reportBusy = busy)}
+/>
 {#if pending}<Dialog
     title="You have unsaved changes"
     onclose={() => {

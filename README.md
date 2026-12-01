@@ -93,6 +93,7 @@ More in the [desktop walkthrough](docs/desktop-ui.md) and the [full screenshot s
 - **Project skills.** Register a project and its skills render into the project's own agent folders.
 - **CI-friendly validation.** `ratatoskr validate` renders every machine profile in memory, which is handy for checking content pull requests.
 - **Signed auto-updates.** Nightly by default; configurable in Settings. On macOS the launchd helper checks and installs through a windowless one-shot while the app is closed. Closing the window quits; automatic updates need Background sync. Windows retains its tray updater.
+- **Issue reporting.** Choose **Report Issue** in the desktop app. Every submission sends the Ratatoskr version and OS/architecture to FireFun Games. Opt in to share diagnostic logs after reviewing the preview. If the reporting service fails, you can choose **Copy Report** and **Open Public GitHub Issues**. Anything you post on GitHub Issues is publicly visible. [Public GitHub Issues](https://github.com/oana-ffg/ratatoskr-skill-sync/issues)
 
 ## Install
 

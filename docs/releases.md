@@ -44,6 +44,13 @@ sync becomes stale. The local watchdog must distinguish an intentional **Quit**
 or disabled login startup from a crash; an external monitor needs an explicitly
 configured destination. Neither is installed by this change.
 
+## v0.3.0 release notes
+
+- **Report an issue from the desktop app.** Choose **Report Issue** to send a report to FireFun Games. Reports include the app version and OS/architecture. You can preview and opt in to sharing a diagnostic summary. If sending fails, you can copy the report and open the public GitHub Issues page.
+- **See fresh status on focus.** Returning to the desktop window refreshes status and reloads clean editors when files have changed on disk.
+- **Install macOS updates while the window is idle.** With automatic updates and Background sync enabled, Ratatoskr can install and restart after the window has been out of focus for 30 minutes and has no unsaved changes.
+- For this upgrade from v0.2.27, leave the Mac window closed so the launchd helper can update it with automatic updates and Background sync enabled. On Windows, the running tray's supervised updater handles the upgrade.
+
 ## v0.2.27 release notes
 
 - **Open editors pick up changes on disk automatically.** Skills, global instructions, Agents & machines and Settings reload on workspace refresh or window focus when there are no unsaved edits. Drafts stay in place while you edit.

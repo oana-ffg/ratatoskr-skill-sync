@@ -3,6 +3,7 @@
 mod commands;
 mod desktop_updates;
 mod instance;
+mod issue_intake;
 #[cfg(windows)]
 mod tray;
 mod update_scheduler;
@@ -13,6 +14,8 @@ mod window_lifecycle;
 compile_error!("e2e-webdriver lets any local process drive the app; use it only in debug builds");
 
 fn main() {
+    use tauri::Manager as _;
+
     match instance::claim(true) {
         Ok(true) => (),
         // Windows forwards a second launch to the tray app through single-instance.
@@ -48,10 +51,12 @@ fn main() {
     #[cfg(any(windows, target_os = "macos"))]
     let autostart = autostart.args(window_lifecycle::AUTOSTART_ARGS);
     builder
+        .manage(commands::Reports::default())
         .manage(update_scheduler::Runtime::default())
-        .on_page_load(|_window, payload| {
+        .on_page_load(|window, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 commands::set_app_error_listener(false);
+                window.state::<commands::Reports>().cancel(None);
             }
         })
         .setup(|app| {
@@ -71,8 +76,15 @@ fn main() {
         })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(autostart.build())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            commands::report_context,
+            commands::report_diagnostics,
+            commands::submit_issue_report,
+            commands::cancel_issue_report,
+            commands::copy_issue_text,
+            commands::open_issue_tracker,
             commands::read_job_log,
             commands::preview_stale_target,
             commands::resolve_stale_target,
@@ -143,6 +155,14 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Failed to build Ratatoskr Skill Sync")
         .run(|app, event| {
+            if matches!(&event, tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } if label == "main")
+            {
+                app.state::<commands::Reports>().cancel(None);
+            }
             #[cfg(target_os = "macos")]
             match event {
                 tauri::RunEvent::Reopen { .. } => {
