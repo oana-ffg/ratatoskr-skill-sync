@@ -1,0 +1,375 @@
+<script lang="ts">
+  import { Channel } from "@tauri-apps/api/core";
+  import { SvelteMap } from "svelte/reactivity";
+  import Dialog from "./Dialog.svelte";
+  import {
+    asReportFailure,
+    copyableReport,
+    reportApi,
+    reportId,
+    RETRY_WINDOW_MS,
+    type ReportDetails,
+    type ReportFailure,
+    type ReportPhase,
+  } from "../report-issue";
+
+  let { open = $bindable(false) }: { open: boolean } = $props();
+
+  interface Attempt {
+    id: string;
+    firstAttempt: number | null;
+    failure: ReportFailure | null;
+  }
+
+  let summary = $state("");
+  let message = $state("");
+  let replyTo = $state("");
+  let includeLogs = $state(false);
+  let diagnostics = $state<string>();
+  let loadingDiagnostics = $state(false);
+  let diagnosticError = $state("");
+  let context = $state<Awaited<ReturnType<typeof reportApi.context>>>();
+  let contextError = $state("");
+  let phase = $state<ReportPhase | "starting" | "cancelling">();
+  let submissionChannel: Channel<ReportPhase> | undefined;
+  let submitted = $state(false);
+  let fallback = $state(false);
+  let feedback = $state("");
+  let actionError = $state("");
+  let now = $state(Date.now());
+  let retryAfter = $state(0);
+  const attempts = new SvelteMap<string, Attempt>();
+
+  const details: ReportDetails = $derived({
+    summary: summary.trim(),
+    message: message.trim(),
+    replyTo: replyTo.trim(),
+    includeLogs,
+    ...(includeLogs && diagnostics !== undefined ? { logs: diagnostics } : {}),
+  });
+  const key = $derived(JSON.stringify(details));
+  const attempt = $derived(attempts.get(key));
+  const expired = $derived(
+    attempt?.firstAttempt != null &&
+      now >= attempt.firstAttempt + RETRY_WINDOW_MS,
+  );
+  const waitSeconds = $derived(Math.ceil(Math.max(0, retryAfter - now) / 1000));
+  const clockNeeded = $derived(
+    waitSeconds > 0 || (attempt?.firstAttempt != null && !expired),
+  );
+  const cannotSubmit = $derived(
+    !!phase ||
+      !details.message ||
+      (includeLogs && diagnostics === undefined) ||
+      expired ||
+      waitSeconds > 0 ||
+      attempt?.failure?.retry === "edit_required",
+  );
+
+  $effect(() => {
+    if (open && !context) {
+      void reportApi
+        .context()
+        .then((value) => {
+          context = value;
+          contextError = "";
+        })
+        .catch(() => {
+          contextError =
+            "Could not read the app details for copying the report.";
+        });
+    }
+  });
+
+  $effect(() => {
+    if (!open || !clockNeeded) return;
+    now = Date.now();
+    const timer = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(timer);
+  });
+
+  function selectDiagnostics(checked: boolean) {
+    includeLogs = checked;
+    diagnosticError = "";
+    if (!includeLogs || diagnostics !== undefined || loadingDiagnostics) return;
+    loadingDiagnostics = true;
+    void reportApi
+      .diagnostics()
+      .then((text) => {
+        if (!text) throw new Error("Empty diagnostic preview");
+        diagnostics = text;
+      })
+      .catch(() => {
+        if (includeLogs) {
+          includeLogs = false;
+          diagnosticError =
+            "Could not prepare a diagnostic preview. You can still submit your description.";
+        }
+      })
+      .finally(() => (loadingDiagnostics = false));
+  }
+
+  function close() {
+    if (phase === "preparing") {
+      void cancel();
+      return;
+    }
+    if (phase) return;
+    open = false;
+    if (submitted) {
+      summary = message = replyTo = "";
+      includeLogs = submitted = fallback = false;
+      diagnostics = undefined;
+      diagnosticError = feedback = actionError = "";
+      // Retain a server-imposed wait across drafts during this app session.
+      attempts.clear();
+    }
+  }
+
+  async function submit(event: SubmitEvent) {
+    event.preventDefault();
+    now = Date.now();
+    if (cannotSubmit) return;
+    const submittedKey = key;
+    const sentDetails = $state.snapshot(details);
+    const previous = attempt;
+    const current = {
+      id: previous?.id ?? reportId(),
+      firstAttempt: previous?.firstAttempt ?? now,
+      failure: null,
+    };
+    attempts.set(submittedKey, current);
+    phase = "starting";
+    feedback = actionError = "";
+    try {
+      const channel = new Channel<ReportPhase>((next) => {
+        if (
+          submissionChannel === channel &&
+          (phase !== "cancelling" || next === "sending")
+        )
+          phase = next;
+      });
+      submissionChannel = channel;
+      await reportApi.submit(current.id, sentDetails, channel);
+      submitted = true;
+    } catch (error) {
+      const failure = asReportFailure(error);
+      if (failure.retry === "cancelled") {
+        feedback = failure.message;
+        attempts.set(
+          submittedKey,
+          previous ?? { ...current, firstAttempt: null },
+        );
+      } else {
+        const failedAt = Date.now();
+        now = failedAt;
+        if (failure.retryAfterSeconds)
+          retryAfter = Math.max(
+            retryAfter,
+            failedAt + failure.retryAfterSeconds * 1000,
+          );
+        attempts.set(submittedKey, { ...current, failure });
+        fallback = true;
+      }
+    } finally {
+      submissionChannel = undefined;
+      phase = undefined;
+    }
+  }
+
+  async function cancel() {
+    const channel = submissionChannel;
+    if (phase !== "preparing" || !channel) return;
+    phase = "cancelling";
+    try {
+      await reportApi.cancel(channel.id);
+    } catch {
+      if (submissionChannel === channel && phase === "cancelling") {
+        phase = "preparing";
+        actionError = "Could not cancel report preparation.";
+      }
+    }
+  }
+
+  async function runFallback(
+    action: () => Promise<void>,
+    success: string,
+    error: string,
+  ) {
+    actionError = feedback = "";
+    try {
+      await action();
+      feedback = success;
+    } catch {
+      actionError = error;
+    }
+  }
+
+  function copyReport() {
+    if (!context) return;
+    const id = attempt?.id ?? reportId();
+    if (!attempt) attempts.set(key, { id, firstAttempt: null, failure: null });
+    const text = copyableReport(context, id, details);
+    void runFallback(
+      () => reportApi.copy(text),
+      "Report copied.",
+      "Could not copy the report to the clipboard.",
+    );
+  }
+</script>
+
+{#if open}
+  <Dialog
+    title="Report Issue"
+    onclose={close}
+    showError={false}
+    closeDisabled={!!phase && phase !== "preparing"}
+  >
+    {#if submitted}
+      <p role="status" class="success-message">Your report was submitted.</p>
+      <footer class="dialog-actions">
+        <button class="primary" onclick={close}>Done</button>
+      </footer>
+    {:else}
+      <form onsubmit={submit}>
+        <fieldset disabled={!!phase}>
+          <label>
+            Summary <small>Optional</small>
+            <input bind:value={summary} />
+          </label>
+          <label>
+            Description
+            <textarea bind:value={message} rows="5" required></textarea>
+          </label>
+          <label>
+            Reply email <small>Optional</small>
+            <input
+              type="text"
+              inputmode="email"
+              autocomplete="email"
+              bind:value={replyTo}
+            />
+          </label>
+          <label class="diagnostics-toggle">
+            <input
+              type="checkbox"
+              checked={includeLogs}
+              onchange={(event) =>
+                selectDiagnostics(event.currentTarget.checked)}
+            />
+            Include diagnostic logs
+          </label>
+          {#if includeLogs}
+            {#if diagnostics !== undefined}
+              <textarea
+                class="diagnostic-preview"
+                aria-label="Diagnostic preview"
+                rows="7"
+                readonly
+                value={diagnostics}></textarea>
+            {:else}
+              <p role="status">Preparing the diagnostic preview…</p>
+            {/if}
+          {/if}
+        </fieldset>
+        {#if diagnosticError}<p class="error-message" role="alert">
+            {diagnosticError}
+          </p>{/if}
+        {#if expired}
+          <p class="error-message" role="alert">
+            The 23-hour retry window has ended. The previous report's delivery
+            is unconfirmed. You can copy the report and open GitHub Issues.
+          </p>
+        {:else if attempt?.failure}
+          <p class="error-message" role="alert">{attempt.failure.message}</p>
+        {/if}
+        {#if contextError && fallback}<p class="error-message" role="alert">
+            {contextError}
+          </p>{/if}
+        {#if actionError}<p class="error-message" role="alert">
+            {actionError}
+          </p>{/if}
+        {#if phase || feedback}
+          <p role="status">
+            {phase === "sending"
+              ? "Sending your report…"
+              : phase === "cancelling"
+                ? "Cancelling report preparation…"
+                : phase
+                  ? "Preparing your report…"
+                  : feedback}
+          </p>
+        {/if}
+        {#if waitSeconds > 0 && !expired}
+          <p class="muted">Try again in {waitSeconds} seconds.</p>
+        {/if}
+        <footer class="dialog-actions">
+          <button type="submit" class="primary" disabled={cannotSubmit}>
+            {attempt?.failure?.retry === "allowed"
+              ? "Retry submission"
+              : "Submit report"}
+          </button>
+          {#if phase === "preparing"}
+            <button type="button" onclick={cancel}>Cancel preparation</button>
+          {:else if !phase}
+            <button type="button" onclick={close}>Close</button>
+          {/if}
+          {#if fallback && !phase}
+            <button type="button" onclick={copyReport} disabled={!context}
+              >Copy Report</button
+            >
+            {#if includeLogs && diagnostics !== undefined}
+              <button
+                type="button"
+                onclick={() => {
+                  const text = diagnostics;
+                  if (text !== undefined)
+                    void runFallback(
+                      () => reportApi.copy(text),
+                      "Diagnostics copied.",
+                      "Could not copy diagnostics to the clipboard.",
+                    );
+                }}>Copy Diagnostics</button
+              >
+            {/if}
+            <button
+              type="button"
+              onclick={() =>
+                runFallback(
+                  reportApi.openIssues,
+                  "",
+                  "Could not open GitHub Issues in your browser.",
+                )}>Open GitHub Issues</button
+            >
+          {/if}
+        </footer>
+      </form>
+    {/if}
+  </Dialog>
+{/if}
+
+<style>
+  fieldset {
+    padding: 0;
+    margin: 0;
+    border: 0;
+    min-inline-size: 0;
+  }
+  .diagnostics-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .diagnostics-toggle input {
+    margin: 0;
+  }
+  .diagnostic-preview {
+    display: block;
+    max-height: 12rem;
+    overflow: auto;
+    resize: none;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+</style>

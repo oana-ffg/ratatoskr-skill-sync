@@ -29,6 +29,20 @@ pub struct JobStatus {
     pub background_error: Option<String>,
 }
 
+#[derive(Debug, Default)]
+pub struct SyncActivity {
+    pub completed: usize,
+    pub failed: usize,
+    pub incomplete: usize,
+}
+
+fn history_path(settings: &Settings) -> PathBuf {
+    settings
+        .state_dir
+        .join(&settings.machine)
+        .join("sync-history.json")
+}
+
 fn now() -> Result<u64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -58,10 +72,7 @@ pub(crate) fn finish(settings: &Settings, mut run: JobRun, error: Option<&str>) 
     run.finished_at = Some(now()?);
     run.error = error.map(str::to_owned);
     store(settings, &run)?;
-    let path = settings
-        .state_dir
-        .join(&settings.machine)
-        .join("sync-history.json");
+    let path = history_path(settings);
     no_symlinks(&path)?;
     let mut history: Vec<JobRun> = if path.try_exists()? {
         serde_json::from_slice(&fs::read(&path)?)?
@@ -73,6 +84,36 @@ pub(crate) fn finish(settings: &Settings, mut run: JobRun, error: Option<&str>) 
         history.drain(..history.len() - 64);
     }
     atomic_write(&path, &serde_json::to_vec(&history)?)
+}
+
+/// Summarize the last ten recorded syncs without returning timestamps or error text.
+pub fn recent_sync_activity(settings: &Settings) -> Result<SyncActivity> {
+    const HISTORY_LIMIT: u64 = 1024 * 1024;
+    settings.validate()?;
+    let path = history_path(settings);
+    no_symlinks(&path)?;
+    let mut activity = SyncActivity::default();
+    if path.try_exists()? {
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(HISTORY_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= HISTORY_LIMIT,
+            "Sync history is too large"
+        );
+        let runs: Vec<JobRun> = serde_json::from_slice(&bytes)?;
+        for run in runs.iter().rev().take(10) {
+            if run.error.is_some() {
+                activity.failed += 1;
+            } else if run.finished_at.is_some() {
+                activity.completed += 1;
+            } else {
+                activity.incomplete += 1;
+            }
+        }
+    }
+    Ok(activity)
 }
 
 /// launchd appends every run's output to these logs and never trims them.
@@ -143,7 +184,7 @@ pub fn job_status(settings: &Settings) -> Result<JobStatus> {
 pub fn job_log(settings: &Settings) -> Result<String> {
     settings.validate()?;
     let state = settings.state_dir.join(&settings.machine);
-    let history = state.join("sync-history.json");
+    let history = history_path(settings);
     no_symlinks(&history)?;
     let mut log = if history.try_exists()? {
         let runs: Vec<JobRun> = serde_json::from_slice(&fs::read(history)?)?;
@@ -214,6 +255,56 @@ pub fn detect_helper(executable: &Path, search_path: Option<&std::ffi::OsStr>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_sync_activity_counts_only_the_latest_ten_records_and_caps_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let settings = Settings {
+            source: root.join("source"),
+            state_dir: root.join("state"),
+            machine: "test".into(),
+            ..Default::default()
+        };
+        fs::create_dir(&settings.source).unwrap();
+        let history = history_path(&settings);
+        assert_eq!(recent_sync_activity(&settings).unwrap().completed, 0);
+
+        let mut runs = vec![
+            JobRun {
+                error: Some("older failure".into()),
+                ..JobRun::default()
+            };
+            4
+        ];
+        runs.extend(vec![
+            JobRun {
+                finished_at: Some(123),
+                ..JobRun::default()
+            };
+            8
+        ]);
+        runs.push(JobRun {
+            error: Some("could include private paths or output".into()),
+            ..JobRun::default()
+        });
+        runs.push(JobRun::default());
+        atomic_write(&history, &serde_json::to_vec(&runs).unwrap()).unwrap();
+
+        let activity = recent_sync_activity(&settings).unwrap();
+        assert_eq!(
+            (activity.completed, activity.failed, activity.incomplete),
+            (8, 1, 1)
+        );
+
+        atomic_write(&history, &vec![b' '; 1024 * 1024 + 1]).unwrap();
+        assert!(
+            recent_sync_activity(&settings)
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

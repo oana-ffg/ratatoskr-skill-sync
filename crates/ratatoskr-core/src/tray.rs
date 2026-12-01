@@ -89,6 +89,21 @@ pub struct ProblemIdentity {
     context: String,
     kind: ProblemKind,
 }
+impl ProblemIdentity {
+    /// Broad diagnostic labels contain no values from the underlying error.
+    pub fn category(&self) -> &'static str {
+        match self.kind {
+            ProblemKind::Io(_) => "file or system I/O",
+            ProblemKind::Git(_) => "Git",
+            ProblemKind::Http(_) => "HTTP",
+            ProblemKind::Timeout => "timeout",
+            ProblemKind::Network => "network",
+            ProblemKind::Configuration => "configuration",
+            ProblemKind::InvalidData => "invalid data",
+            ProblemKind::Other => "unclassified",
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum ProblemKind {
