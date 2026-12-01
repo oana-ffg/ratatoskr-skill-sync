@@ -46,9 +46,10 @@ configured destination. Neither is installed by this change.
 
 ## v0.3.0 release notes
 
-- **Report an issue from the desktop app.** Choose **Report Issue** to send a report to FireFun Games. Reports include the app version and OS/architecture. Diagnostic logs are off by default, and you can preview them before choosing to share them. If sending fails, you can copy the report and open the public GitHub Issues page.
-- **See fresh status on focus.** Returning to the desktop window refreshes status and reloads editors without unsaved changes.
-- **Install macOS updates while the window is idle.** With automatic updates enabled, Ratatoskr can install and restart while an open window is out of focus and has no unsaved changes.
+- **Report an issue from the desktop app.** Choose **Report Issue** to send a report to FireFun Games. Reports include the app version and OS/architecture. You can preview and opt in to sharing a diagnostic summary. If sending fails, you can copy the report and open the public GitHub Issues page.
+- **See fresh status on focus.** Returning to the desktop window refreshes status and reloads clean editors when files have changed on disk.
+- **Install macOS updates while the window is idle.** With automatic updates and Background sync enabled, Ratatoskr can install and restart after the window has been out of focus for 30 minutes and has no unsaved changes.
+- For this upgrade from v0.2.27, leave the Mac window closed so the launchd helper can update it with automatic updates and Background sync enabled. On Windows, the running tray's supervised updater handles the upgrade.
 
 ## v0.2.27 release notes
 
