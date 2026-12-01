@@ -131,6 +131,7 @@ export interface Jobs {
   current_error: string | null;
   helper_update_error: string | null;
   desktop_update_error: string | null;
+  pending_desktop_update: string | null;
   background_error: string | null;
 }
 export interface Legacy {
@@ -201,6 +202,7 @@ export interface Snapshot {
   helper: string | null;
   helper_error: string | null;
   schedule_installed?: boolean;
+  desktop_restart_pending?: boolean;
   jobs: Jobs;
   presets: Preset[];
   preview_targets: {
@@ -385,9 +387,12 @@ export function isSourceChangedError(error: unknown): boolean {
     errorText(error),
   );
 }
-export function relativeTime(seconds: number | null | undefined): string {
+export function relativeTime(
+  seconds: number | null | undefined,
+  nowMs = Date.now(),
+): string {
   if (!seconds) return "No completed sync yet";
-  const minutes = Math.max(0, Math.floor((Date.now() / 1000 - seconds) / 60));
+  const minutes = Math.max(0, Math.floor((nowMs / 1000 - seconds) / 60));
   return minutes < 1
     ? "Just now"
     : minutes < 60

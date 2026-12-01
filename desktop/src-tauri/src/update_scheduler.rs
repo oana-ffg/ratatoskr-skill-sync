@@ -1,4 +1,6 @@
-//! Native request polling; non-macOS platforms also own the resident nightly clock.
+//! Native request polling, the macOS idle installer, and the Windows nightly clock.
+#[cfg(target_os = "macos")]
+use std::{sync::Mutex, time::Instant};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -10,6 +12,8 @@ pub(crate) struct Runtime {
     busy: AtomicBool,
     #[cfg(target_os = "macos")]
     expired: AtomicBool,
+    #[cfg(target_os = "macos")]
+    idle: Mutex<IdleUpdate>,
     #[cfg(not(target_os = "macos"))]
     startup: tokio::sync::OnceCell<Result<bool, String>>,
 }
@@ -127,6 +131,8 @@ fn poll_requests(handle: tauri::AppHandle) {
 pub(crate) fn setup(app: &tauri::App) {
     let handle = app.handle().clone();
     poll_requests(handle.clone());
+    #[cfg(target_os = "macos")]
+    poll_idle_updates(handle);
     #[cfg(not(target_os = "macos"))]
     tauri::async_runtime::spawn(async move {
         report(&handle, &startup(handle.clone()).await);
@@ -140,6 +146,150 @@ pub(crate) fn setup(app: &tauri::App) {
                 let installed =
                     crate::commands::automatic_update(handle.clone(), true, false).await;
                 report(&handle, &installed);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+const IDLE_BEFORE_UPDATE: Duration = Duration::from_secs(30 * 60);
+#[cfg(target_os = "macos")]
+const IDLE_UPDATE_RETRY: Duration = Duration::from_secs(60 * 60);
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct IdleUpdate {
+    // None means focused or focus has yet to be observed.
+    unfocused_since: Option<Instant>,
+    last_attempt: Option<Instant>,
+}
+
+#[cfg(target_os = "macos")]
+impl IdleUpdate {
+    fn focus_changed(&mut self, focused: bool, now: Instant) {
+        if focused {
+            self.unfocused_since = None;
+        } else {
+            self.unfocused_since.get_or_insert(now);
+        }
+    }
+
+    fn eligible(&self, now: Instant, has_window: bool, busy: bool) -> bool {
+        has_window
+            && !busy
+            && self
+                .unfocused_since
+                .is_some_and(|since| now.duration_since(since) >= IDLE_BEFORE_UPDATE)
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.last_attempt
+            .is_none_or(|last| now.duration_since(last) >= IDLE_UPDATE_RETRY)
+    }
+
+    fn begin_attempt(&mut self, now: Instant, has_window: bool, busy: bool) -> bool {
+        if !self.eligible(now, has_window, busy) || !self.due(now) {
+            return false;
+        }
+        self.last_attempt = Some(now);
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn focus_changed(app: &tauri::AppHandle, focused: bool) {
+    app.state::<Runtime>()
+        .idle
+        .lock()
+        .expect("desktop idle state")
+        .focus_changed(focused, Instant::now());
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn window_idle(app: &tauri::AppHandle) -> bool {
+    let has_window = crate::window_lifecycle::has_window(app);
+    app.state::<Runtime>()
+        .idle
+        .lock()
+        .expect("desktop idle state")
+        .eligible(Instant::now(), has_window, busy(app))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn begin_idle_attempt(app: &tauri::AppHandle) -> bool {
+    let has_window = crate::window_lifecycle::has_window(app);
+    app.state::<Runtime>()
+        .idle
+        .lock()
+        .expect("desktop idle state")
+        .begin_attempt(Instant::now(), has_window, busy(app))
+}
+
+#[cfg(target_os = "macos")]
+fn idle_attempt_due(app: &tauri::AppHandle) -> bool {
+    app.state::<Runtime>()
+        .idle
+        .lock()
+        .expect("desktop idle state")
+        .due(Instant::now())
+}
+
+#[cfg(target_os = "macos")]
+fn record_failed_idle_attempt(app: &tauri::AppHandle) {
+    app.state::<Runtime>()
+        .idle
+        .lock()
+        .expect("desktop idle state")
+        .last_attempt = Some(Instant::now());
+}
+
+#[cfg(target_os = "macos")]
+fn poll_idle_updates(handle: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut restart_failed_at: Option<Instant> = None;
+        let mut last_attempt_error = None;
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if window_idle(&handle)
+                && crate::commands::installed_update().is_none()
+                && idle_attempt_due(&handle)
+            {
+                let failure = crate::commands::idle_update(handle.clone()).await.err();
+                if let Some(error) = &failure {
+                    record_failed_idle_attempt(&handle);
+                    if failure != last_attempt_error {
+                        report(&handle, &Err(error.clone()));
+                    }
+                }
+                last_attempt_error = failure;
+            }
+            if crate::commands::installed_update().is_some_and(|update| update.restart_when_idle)
+                && (window_idle(&handle) || !crate::window_lifecycle::has_window(&handle))
+                && restart_failed_at.is_none_or(|last| last.elapsed() >= IDLE_UPDATE_RETRY)
+            {
+                let app = handle.clone();
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(error) = crate::commands::restart_idle_update(&app) {
+                        let message =
+                            format!("Installed the update, but restarting failed: {error:#}");
+                        crate::commands::report_headless_error(&message);
+                        report(&app, &Err(message));
+                        return false;
+                    }
+                    true
+                })
+                .await;
+                match result {
+                    Ok(true) => (),
+                    Ok(false) => restart_failed_at = Some(Instant::now()),
+                    Err(error) => {
+                        restart_failed_at = Some(Instant::now());
+                        report(
+                            &handle,
+                            &Err(format!("Desktop restart task failed: {error}")),
+                        );
+                    }
+                }
             }
         }
     });
@@ -240,6 +390,45 @@ fn poll_requests(handle: tauri::AppHandle) {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_update_needs_a_clean_open_window_and_continuous_unfocus() {
+        let start = Instant::now();
+        let threshold = start + IDLE_BEFORE_UPDATE;
+        let mut idle = IdleUpdate::default();
+        assert!(!idle.eligible(threshold, true, false));
+        idle.focus_changed(false, start);
+        idle.focus_changed(false, start + Duration::from_secs(1));
+        assert!(!idle.eligible(threshold - Duration::from_secs(1), true, false));
+        assert!(!idle.eligible(threshold, false, false));
+        assert!(!idle.eligible(threshold, true, true));
+        assert!(idle.eligible(threshold, true, false));
+        idle.focus_changed(true, threshold);
+        assert!(!idle.eligible(threshold, true, false));
+        idle.focus_changed(false, threshold);
+        assert!(!idle.eligible(threshold, true, false));
+        assert!(idle.eligible(threshold + IDLE_BEFORE_UPDATE, true, false));
+    }
+
+    #[test]
+    fn idle_network_attempts_are_at_least_an_hour_apart() {
+        let mut idle = IdleUpdate::default();
+        let start = Instant::now();
+        idle.focus_changed(false, start);
+        let first = start + IDLE_BEFORE_UPDATE;
+        assert!(!idle.begin_attempt(first, true, true));
+        assert!(idle.begin_attempt(first, true, false));
+        assert!(!idle.begin_attempt(
+            first + IDLE_UPDATE_RETRY - Duration::from_secs(1),
+            true,
+            false
+        ));
+        let next = first + IDLE_UPDATE_RETRY;
+        idle.focus_changed(true, next);
+        assert!(!idle.begin_attempt(next, true, false));
+        idle.focus_changed(false, next);
+        assert!(idle.begin_attempt(next + IDLE_BEFORE_UPDATE, true, false));
+    }
+
     #[test]
     fn background_exits_without_a_request_but_an_open_window_or_install_keeps_it_alive() {
         assert!(headless_done(false, false, false));

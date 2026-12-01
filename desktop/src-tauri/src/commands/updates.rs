@@ -6,13 +6,42 @@ use crate::desktop_updates::{UpdateContext, manual_update_with};
 use ratatoskr_core as core;
 use tauri_plugin_updater::UpdaterExt;
 
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(crate) struct InstalledUpdate {
+    version: String,
+    pub(crate) restart_when_idle: bool,
+}
+
+#[cfg(target_os = "macos")]
+static INSTALLED_UPDATE: Mutex<Option<InstalledUpdate>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn installed_update() -> Option<InstalledUpdate> {
+    INSTALLED_UPDATE
+        .lock()
+        .expect("installed update state")
+        .clone()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mark_installed_update(version: &str, restart_when_idle: bool) {
+    *INSTALLED_UPDATE.lock().expect("installed update state") = Some(InstalledUpdate {
+        version: version.into(),
+        restart_when_idle,
+    });
+}
+
 fn install_desktop_update(
     app: &tauri::AppHandle,
     update: tauri_plugin_updater::Update,
 ) -> anyhow::Result<()> {
     // The updater verifies the signed download before invoking the installer.
     let bytes = tauri::async_runtime::block_on(update.download(|_, _| (), || ()))?;
-    install_downloaded_update(app, &update, bytes, false)
+    install_downloaded_update(app, &update, bytes, false)?;
+    #[cfg(target_os = "macos")]
+    mark_installed_update(&update.version, false);
+    Ok(())
 }
 
 /// `quiet` installs run unattended: the restart that follows keeps the window hidden.
@@ -74,6 +103,13 @@ fn desktop_updater(
     app: &tauri::AppHandle,
     settings: &core::updates::UpdateSettings,
 ) -> anyhow::Result<tauri_plugin_updater::Updater> {
+    Ok(desktop_updater_builder(app, settings)?.build()?)
+}
+
+fn desktop_updater_builder(
+    app: &tauri::AppHandle,
+    settings: &core::updates::UpdateSettings,
+) -> anyhow::Result<tauri_plugin_updater::UpdaterBuilder> {
     let builder = app
         .updater_builder()
         .pubkey(settings.tauri_public_key()?)
@@ -88,7 +124,7 @@ fn desktop_updater(
     } else {
         builder
     };
-    Ok(builder.build()?)
+    Ok(builder)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -117,6 +153,74 @@ fn update_result<T>(context: &UpdateContext, result: anyhow::Result<T>) -> Reply
 #[tauri::command]
 pub(crate) async fn startup_update(app: tauri::AppHandle) -> Reply<bool> {
     crate::update_scheduler::window_startup(app).await
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn idle_update(app: tauri::AppHandle) -> Reply<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _mutation = match MUTATION.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
+        if installed_update().is_some() {
+            return Ok(());
+        }
+        let context = update_context()?;
+        let Some(pending) = context.pending_desktop_update() else {
+            return Ok(());
+        };
+        let Some(target) = crate::window_lifecycle::IdleInstallTarget::for_current_app()
+            .map_err(|error| format!("{error:#}"))?
+        else {
+            return Ok(());
+        };
+        let Some(_idle) = context
+            .idle_guard(false)
+            .map_err(|error| format!("{error:#}"))?
+        else {
+            return Ok(());
+        };
+        if !crate::update_scheduler::begin_idle_attempt(&app) {
+            return Ok(());
+        }
+        // The helper owns unattended check alerts. Surface a transient check
+        // or download failure in the desktop without sending a separate alert.
+        let download = (|| -> anyhow::Result<_> {
+            let updater = desktop_updater_builder(&app, context.settings())?
+                .executable_path(target.staged_executable())
+                .build()?;
+            let update = tauri::async_runtime::block_on(updater.check())?;
+            let Some(update) = update else {
+                return Ok(None);
+            };
+            let bytes = tauri::async_runtime::block_on(update.download(|_, _| (), || ()))?;
+            Ok(Some((update, bytes)))
+        })()
+        .map_err(|error| format!("Desktop update check or download: {error:#}"))?;
+        let result = match download {
+            Some((update, bytes)) => target.install(&app, &update, bytes),
+            None => context
+                .clear_pending_desktop_update(&pending)
+                .map(|()| true),
+        };
+        match result {
+            Ok(false) => Ok(()), // Deferral leaves update health and the helper hint alone.
+            _ => update_result(&context, result.map(|_| ())),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn restart_idle_update(app: &tauri::AppHandle) -> anyhow::Result<()> {
+    let _mutation = match MUTATION.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+        Err(error) => anyhow::bail!("{error}"),
+    };
+    crate::window_lifecycle::quiet_restart_if_idle(app)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -229,6 +333,19 @@ pub(crate) async fn requested_update(app: tauri::AppHandle) -> Reply<()> {
         #[cfg(not(target_os = "macos"))]
         let _nightly = NIGHTLY.lock().map_err(|e| e.to_string())?;
         let result = (|| -> anyhow::Result<Option<DesktopRequestOutcome>> {
+            #[cfg(target_os = "macos")]
+            if let Some(installed) = installed_update() {
+                let installing = DesktopRequestOutcome::Installing {
+                    version: installed.version,
+                };
+                core::updates::answer_desktop_request(
+                    &data,
+                    &request,
+                    chrono::Local::now().fixed_offset(),
+                    installing.clone(),
+                )?;
+                return Ok(Some(installing));
+            }
             // Defer before checking too: the spawning helper still owns sync.lock.
             // Retrying a contended lock must not perform a GET every five seconds.
             #[cfg(target_os = "macos")]
@@ -381,6 +498,10 @@ pub(crate) async fn update_desktop(
 ) -> Reply<crate::desktop_updates::DesktopUpdateResult> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = MUTATION.lock().map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        if installed_update().is_some() {
+            return Ok(crate::desktop_updates::DesktopUpdateResult::installed());
+        }
         let context = update_context()?;
         #[cfg(not(target_os = "macos"))]
         let mut nightly = NIGHTLY.lock().map_err(|e| e.to_string())?;
@@ -388,6 +509,8 @@ pub(crate) async fn update_desktop(
         {
             nightly.pending = None;
         }
+        #[cfg(target_os = "macos")]
+        let pending = install.then(|| context.pending_desktop_update()).flatten();
         let result = manual_update_with(
             &context,
             chrono::Local::now().fixed_offset(),
@@ -402,6 +525,17 @@ pub(crate) async fn update_desktop(
                 Ok(())
             },
         );
+        #[cfg(target_os = "macos")]
+        let result = result.and_then(|outcome| {
+            if !outcome.available
+                && !outcome.installed
+                && let Some(pending) = pending
+                && let Some(_idle) = context.idle_guard(false)?
+            {
+                context.clear_pending_desktop_update(&pending)?;
+            }
+            Ok(outcome)
+        });
         update_result(&context, result)
     })
     .await

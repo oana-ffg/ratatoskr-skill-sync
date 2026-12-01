@@ -34,6 +34,57 @@ fn error(settings: &crate::Settings) -> Option<String> {
     crate::job_status(settings).unwrap().desktop_update_error
 }
 #[test]
+fn pending_hint_requires_matching_automatic_settings_and_newer_semver() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = alert_settings(&temp);
+    let data = dunce::canonicalize(temp.path()).unwrap();
+    let now = clock("2026-11-08T12:00:00+01:00");
+    assert_eq!(pending_desktop_update(&settings, "0.2.21"), None);
+    run(&settings, &data, now, || {
+        let mut release = release()?.unwrap();
+        release.version = "v999.0.0".into();
+        Ok(Some(release))
+    })
+    .unwrap();
+    assert_eq!(
+        pending_desktop_update(&settings, "v999.0.0-rc.1").as_deref(),
+        Some("v999.0.0")
+    );
+    for version in ["999.0.0", "999.0.1", "invalid"] {
+        assert_eq!(pending_desktop_update(&settings, version), None);
+    }
+    let original = settings.updates.clone();
+    settings.updates.automatic = false;
+    assert_eq!(pending_desktop_update(&settings, "0.2.21"), None);
+    settings.updates = original.clone();
+    settings.updates.time = "15:30".into();
+    assert_eq!(pending_desktop_update(&settings, "0.2.21"), None);
+    settings.updates = original;
+    let original_bytes = std::fs::read(ledger(&settings)).unwrap();
+    let _guard = idle_guard(&settings, false).unwrap().unwrap();
+    clear_pending_desktop_update(&settings, "old response").unwrap();
+    assert_eq!(std::fs::read(ledger(&settings)).unwrap(), original_bytes);
+    clear_pending_desktop_update(&settings, "v999.0.0").unwrap();
+    assert_eq!(pending_desktop_update(&settings, "0.2.21"), None);
+    let settled: State =
+        serde_json::from_slice(&std::fs::read(ledger(&settings)).unwrap()).unwrap();
+    assert_eq!(settled.helper_checks.unwrap().success, Some(now));
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_hint_does_not_read_symlinked_ledgers() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings = alert_settings(&temp);
+    let data = dunce::canonicalize(temp.path()).unwrap();
+    let now = clock("2026-11-08T12:00:00+01:00");
+    run(&settings, &data, now, release).unwrap();
+    let moved = data.join("ledger");
+    std::fs::rename(ledger(&settings), &moved).unwrap();
+    std::os::unix::fs::symlink(moved, ledger(&settings)).unwrap();
+    assert_eq!(pending_desktop_update(&settings, "0.2.21"), None);
+}
+#[test]
 fn current_app_with_ui_closed_for_days_sends_no_alert() {
     let temp = tempfile::tempdir().unwrap();
     let mut settings = alert_settings(&temp);
@@ -240,6 +291,7 @@ fn corrupt_ledger_alerts_and_current_check_clears_monitoring_failure() {
         .is_err()
     );
     assert!(error(&settings).unwrap().starts_with(MONITORING_FAILED));
+    assert_eq!(pending_desktop_update(&settings, "0.2.21"), None);
     std::fs::remove_file(ledger(&settings)).unwrap();
     run(
         &settings,

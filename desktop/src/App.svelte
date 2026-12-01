@@ -56,6 +56,7 @@
   let unsaved = $state(false);
   let epoch = $state(0);
   let busy = $state(false);
+  let updating = $state(false);
   let saving = $state(false);
   let progress = $state<{ text: string; started: number } | null>(null);
   let stageSeconds = $state(0);
@@ -141,19 +142,22 @@
   let refreshing: Promise<void> | undefined;
   let revision = 0;
   let editorSync = $state(0);
+  let dismissedUpdate = $state<string | null>(null);
   let disposed = false;
   const protectedState = () => dirty || unsaved || busy || !!pending;
-  function update(w: Snapshot | null, asOf = Date.now()) {
+  function update(w: Snapshot | null, asOf = Date.now(), reloadEditor = true) {
     revision++;
+    if (w?.jobs.pending_desktop_update !== dismissedUpdate)
+      dismissedUpdate = null;
     workspace = w;
     if (w?.source_edit) sourceEdit = w.source_edit;
     snapshotAt = asOf;
     refreshError = "";
     deferred = false;
     now = Date.now();
-    editorSync++;
+    if (reloadEditor) editorSync++;
   }
-  function refresh(): Promise<void> {
+  function refresh(reloadEditor = true): Promise<void> {
     if (protectedState()) {
       deferred = true;
       return Promise.resolve();
@@ -161,6 +165,7 @@
     if (refreshing) return refreshing;
     deferred = false;
     const current = revision;
+    const currentEditorSync = editorSync;
     const started = Date.now();
     refreshing = (async () => {
       try {
@@ -168,7 +173,8 @@
         if (disposed || current !== revision) return;
         // An edit or mutation can begin while IPC is in flight.
         if (protectedState()) deferred = true;
-        else update(w, started);
+        else
+          update(w, started, reloadEditor && currentEditorSync === editorSync);
       } catch (e) {
         if (!disposed && current === revision) refreshError = errorText(e);
       } finally {
@@ -181,13 +187,46 @@
     if (ready && windowVisible && deferred && !protectedState())
       untrack(() => void refresh());
   });
-  const snapshotAge = $derived.by(() => {
-    // Keep relative labels advancing even when refreshes fail or are deferred.
-    void now;
-    return snapshotAt === null
+  const snapshotAge = $derived(
+    snapshotAt === null
       ? "No good snapshot yet"
-      : `As of ${relativeTime(snapshotAt / 1000).toLowerCase()}`;
-  });
+      : `As of ${relativeTime(snapshotAt / 1000, now).toLowerCase()}`,
+  );
+  const finishedAt = $derived(workspace?.jobs.last_run?.finished_at);
+  const syncAge = $derived(
+    finishedAt ? `Synced ${relativeTime(finishedAt, now).toLowerCase()}` : null,
+  );
+  const pendingUpdate = $derived(
+    isTauri() && workspace?.jobs.pending_desktop_update !== dismissedUpdate
+      ? workspace?.jobs.pending_desktop_update
+      : null,
+  );
+  const restartPending = $derived(
+    isTauri() && workspace?.desktop_restart_pending,
+  );
+  async function installUpdate() {
+    if (protectedState()) return;
+    const version = pendingUpdate;
+    updating = busy = true;
+    error = "";
+    let current = false;
+    try {
+      const result = await api.command<{
+        available: boolean;
+        installed: boolean;
+      }>("update_desktop", { install: true });
+      if (result.installed) await api.command("restart_desktop");
+      else if (!result.available) {
+        dismissedUpdate = version ?? null;
+        current = true;
+      }
+    } catch (e) {
+      fail(e);
+    } finally {
+      updating = busy = false;
+    }
+    if (current) await refresh();
+  }
   function navigate(action: () => void) {
     const leave = () => {
       unsaved = false;
@@ -255,7 +294,7 @@
   $effect(() => {
     if (isTauri() && ready)
       void api
-        .command("set_desktop_busy", { busy: dirty || busy || !!pending })
+        .command("set_desktop_busy", { busy: protectedState() })
         .catch(fail);
   });
   onMount(() => {
@@ -282,14 +321,15 @@
     const ageTimer = setInterval(() => (now = Date.now()), 10_000);
     const stopRefresh = watchWindow(
       (reason) => {
+        if (!ready) return;
+        const reloadOnActivation = reason !== "poll" && !protectedState();
+        if (reloadOnActivation) editorSync++;
         // Switching between apps must not rescan everything each time. The minute timer and
         // reviewed Apply cover staleness, and a failed refresh retries on the next focus.
         const recent =
           snapshotAt !== null && Date.now() - snapshotAt < FOCUS_REFRESH_MS;
-        if (ready) {
-          if (!(reason === "focus" && recent && !refreshError)) void refresh();
-          else if (!protectedState()) editorSync++;
-        }
+        if (reason !== "focus" || !recent || refreshError)
+          void refresh(!reloadOnActivation);
       },
       (e) => fail(`Automatic workspace refresh: ${errorText(e)}`),
       { onVisibility: (visible) => (windowVisible = visible) },
@@ -420,10 +460,10 @@
               ? "Status unavailable"
               : workspace.jobs.current_error || contentNeedsAttention
                 ? "Sync needs attention"
-                : workspace?.jobs.last_run?.finished_at
-                  ? `Synced ${relativeTime(workspace.jobs.last_run.finished_at).toLowerCase()}`
-                  : "Ready to sync"}</span
-        ><small
+                : (syncAge ?? "Ready to sync")}</span
+        >{#if refreshError && syncAge}<small class="snapshot-age"
+            >{syncAge}</small
+          >{/if}<small
           class="snapshot-age"
           title={snapshotAt === null
             ? undefined
@@ -444,6 +484,22 @@
       </div>
       <div class="top-actions">
         <div class="save-buttons">
+          {#if restartPending || pendingUpdate}
+            <button
+              disabled={protectedState()}
+              title={dirty || unsaved || pending
+                ? "Save or discard changes before updating"
+                : busy
+                  ? "Another operation is in progress"
+                  : undefined}
+              onclick={installUpdate}
+              >{updating
+                ? "Updating…"
+                : restartPending
+                  ? "Restart to finish update"
+                  : `Update ${pendingUpdate}`}</button
+            >
+          {/if}
           {#if (unsaved || saving) && (skill || screen === "Global instructions" || screen === "Agents & machines" || screen === "Settings")}
             <span class="unsaved-indicator">Unsaved changes</span>
             <button disabled={busy} onclick={discard}>Discard</button>

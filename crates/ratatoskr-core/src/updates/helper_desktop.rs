@@ -55,6 +55,63 @@ impl Checks {
     }
 }
 
+fn ledger_path(settings: &crate::Settings) -> PathBuf {
+    settings.state_dir.join(&settings.machine).join(LEDGER)
+}
+
+fn read_ledger(path: &Path) -> Result<Option<Vec<u8>>> {
+    crate::config::no_symlinks(path)?;
+    if path.try_exists()? {
+        return Ok(Some(std::fs::read(path)?));
+    }
+    Ok(None)
+}
+
+impl State {
+    fn pending(&self, settings: &crate::Settings) -> Option<&str> {
+        self.helper_checks
+            .as_ref()
+            .filter(|checks| checks.settings == settings.updates)?
+            .pending
+            .as_deref()
+    }
+}
+
+pub fn pending_desktop_update(settings: &crate::Settings, current_version: &str) -> Option<String> {
+    if !settings.updates.automatic {
+        return None;
+    }
+    // The helper reports invalid ledgers separately. Job status must remain readable.
+    let bytes = read_ledger(&ledger_path(settings)).ok()??;
+    let state: State = serde_json::from_slice(&bytes).ok()?;
+    let pending = state.pending(settings)?;
+    let current = semver::Version::parse(current_version.trim_start_matches('v')).ok()?;
+    let candidate = semver::Version::parse(pending.trim_start_matches('v')).ok()?;
+    candidate
+        .cmp_precedence(&current)
+        .is_gt()
+        .then(|| pending.to_owned())
+}
+
+/// Reconcile the helper's hint after the signed updater verifies there is no release.
+/// The desktop must hold the workspace idle guard throughout this operation.
+pub fn clear_pending_desktop_update(settings: &crate::Settings, expected: &str) -> Result<()> {
+    let path = ledger_path(settings);
+    let Some(bytes) = read_ledger(&path)? else {
+        return Ok(());
+    };
+    let mut state: State = serde_json::from_slice(&bytes)?;
+    if state.pending(settings) == Some(expected)
+        && let Some(checks) = state.helper_checks.as_mut()
+    {
+        checks.pending = None;
+        checks.install_attempt = None;
+        checks.install_error = None;
+        crate::config::atomic_write(&path, &serde_json::to_vec(&state)?)?;
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn helper_desktop_tick(settings: &crate::Settings) -> Result<()> {
     let exe = std::env::current_exe()?;
@@ -101,16 +158,11 @@ fn tick(
     if !bundled_helper_path(exe) || !settings.updates.automatic {
         return clear_monitoring(settings);
     }
-    let path = settings.state_dir.join(&settings.machine).join(LEDGER);
+    let path = ledger_path(settings);
     let mut failure = None;
     let mut verified_current = false;
     let result = (|| -> Result<Option<String>> {
-        crate::config::no_symlinks(&path)?;
-        let stored = if path.try_exists()? {
-            Some(std::fs::read(&path)?)
-        } else {
-            None
-        };
+        let stored = read_ledger(&path)?;
         let mut state: State = stored
             .as_deref()
             .map(serde_json::from_slice)
@@ -153,8 +205,9 @@ fn tick(
         }
         let checks = state.helper_checks.as_mut().expect("initialized checks");
         if let Some(release) = checks.pending.clone() {
-            if semver::Version::parse(version.trim_start_matches('v'))?
-                >= semver::Version::parse(release.trim_start_matches('v'))?
+            if !semver::Version::parse(release.trim_start_matches('v'))?
+                .cmp_precedence(&semver::Version::parse(version.trim_start_matches('v'))?)
+                .is_gt()
             {
                 checks.pending = None;
                 checks.install_attempt = None;

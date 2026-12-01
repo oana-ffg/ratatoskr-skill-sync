@@ -285,6 +285,8 @@ const MONITORING_FAILED: &str = "Desktop update monitoring failed:";
 mod helper_desktop;
 #[cfg(target_os = "macos")]
 pub(crate) use helper_desktop::helper_desktop_tick;
+#[cfg(target_os = "macos")]
+pub use helper_desktop::{clear_pending_desktop_update, pending_desktop_update};
 
 #[derive(Default, Deserialize, Serialize)]
 struct HelperState {

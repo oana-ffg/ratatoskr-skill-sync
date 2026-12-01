@@ -225,8 +225,10 @@ test.each(["Settings", "Agents & machines", "Skill editor"])(
   },
 );
 test("as-of ages during a visible refresh failure, retains last good time and recovers", async () => {
+  current.jobs.last_run!.finished_at = Date.now() / 1000;
   await start();
   expect(screen.getByText("As of just now")).toBeVisible();
+  expect(screen.getByText("Synced just now")).toBeVisible();
   reads.mockRejectedValue(new Error("Cannot read sync history"));
   await vi.advanceTimersByTimeAsync(120_000);
   const alert = await screen.findByRole("alert");
@@ -235,10 +237,26 @@ test("as-of ages during a visible refresh failure, retains last good time and re
   expect(alert).toHaveTextContent("As of 2 min ago");
   expect(alert).toHaveTextContent("Last good snapshot:");
   expect(screen.getByText("Status may be out of date")).toBeVisible();
+  expect(screen.getByText("Synced 2 min ago")).toBeVisible();
   reads.mockImplementation(() => current);
   await fireEvent.click(screen.getByRole("button", { name: "Retry refresh" }));
   await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   expect(screen.getByText("As of just now")).toBeVisible();
+});
+
+test("both relative clocks tick while a dirty draft defers workspace refresh", async () => {
+  current.jobs.last_run!.finished_at = Date.now() / 1000 - 120;
+  await start();
+  await fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+  await fireEvent.click(
+    await screen.findByLabelText("Open Ratatoskr at login"),
+  );
+  expect(screen.getByText("Synced 2 min ago")).toBeVisible();
+  expect(screen.getByText("As of just now")).toBeVisible();
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(reads).toHaveBeenCalledTimes(1);
+  expect(screen.getByText("Synced 4 min ago")).toBeVisible();
+  expect(screen.getByText("As of 2 min ago")).toBeVisible();
 });
 test("coalesces slow focus/show/timer refreshes and rejects a response if editing started during IPC", async () => {
   await start();
@@ -416,6 +434,120 @@ test("clean global instructions auto-reload on refresh and focus without rescann
   );
   expect(reads).toHaveBeenCalledTimes(2);
 });
+
+test("stale focus reloads clean instructions before the workspace scan finishes", async () => {
+  const instructions = vi.fn(() =>
+    structuredClone(oracle("read_global_instructions") as SourceDocument),
+  );
+  mockIPC(
+    (cmd, args) => {
+      if (cmd === "read_workspace") return reads();
+      if (cmd === "read_global_instructions") return instructions();
+      if (cmd === "startup_update" || cmd === "set_desktop_busy") return false;
+      return fixtureIPC(cmd, args as Record<string, unknown>);
+    },
+    { shouldMockEvents: true },
+  );
+  await start();
+  await fireEvent.click(
+    screen.getByRole("button", { name: /Global instructions/ }),
+  );
+  const editor = await screen.findByRole("textbox", {
+    name: "Global instructions editor",
+  });
+  const updated = {
+    ...instructions.mock.results[0].value,
+    text: "Pulled while the window was away.",
+    hash: "updated-hash",
+  };
+  instructions.mockReturnValue(updated);
+  let finish!: (value: Snapshot) => void;
+  reads.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+
+  vi.setSystemTime(Date.now() + 20_000);
+  await focus();
+  expect(reads).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(editor).toHaveTextContent(updated.text));
+  expect(instructions).toHaveBeenCalledTimes(2);
+  expect(screen.getByText("Staging")).toBeVisible();
+
+  finish({ ...current, plan: { ...current.plan, mode: "live" } });
+  expect(await screen.findByText("Live")).toBeVisible();
+  expect(instructions).toHaveBeenCalledTimes(2);
+});
+
+test.each(["installed", "already current", "restart pending", "failed"])(
+  "pending desktop update is protected by drafts and handles %s",
+  async (outcome) => {
+    if (outcome === "restart pending") current.desktop_restart_pending = true;
+    else current.jobs.pending_desktop_update = "v999.0.0";
+    type Outcome = { available: boolean; installed: boolean };
+    let finish!: (value: Outcome) => void;
+    let fail!: (error: Error) => void;
+    const install = new Promise<Outcome>((resolve, reject) => {
+      finish = resolve;
+      fail = reject;
+    });
+    const update = vi.fn((_args: unknown) => install);
+    const restart = vi.fn();
+    mockIPC(
+      (cmd, args) => {
+        if (cmd === "read_workspace") return reads();
+        if (cmd === "update_desktop") return update(args);
+        if (cmd === "restart_desktop") return restart();
+        if (cmd === "startup_update" || cmd === "set_desktop_busy")
+          return false;
+        return fixtureIPC(cmd, args as Record<string, unknown>);
+      },
+      { shouldMockEvents: true },
+    );
+    await start();
+    const button = screen.getByRole("button", {
+      name:
+        outcome === "restart pending"
+          ? "Restart to finish update"
+          : "Update v999.0.0",
+    });
+    expect(button).toBeEnabled();
+    expect(screen.queryByRole("alert")).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+    await fireEvent.click(
+      await screen.findByLabelText("Open Ratatoskr at login"),
+    );
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute(
+      "title",
+      "Save or discard changes before updating",
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(button).toBeEnabled());
+
+    await fireEvent.click(button);
+    expect(update).toHaveBeenCalledExactlyOnceWith({ install: true });
+    expect(screen.getByRole("button", { name: "Updating…" })).toBeDisabled();
+    if (outcome === "failed") {
+      fail(new Error("Download failed"));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Download failed",
+      );
+      expect(button).toBeEnabled();
+    } else {
+      const installed =
+        outcome === "installed" || outcome === "restart pending";
+      finish({ available: false, installed });
+      if (installed)
+        await waitFor(() => expect(restart).toHaveBeenCalledOnce());
+      else {
+        await waitFor(() => expect(button).not.toBeInTheDocument());
+        // The helper may be holding the ledger lock. A stale hint from that
+        // refresh must not bring the already-checked button back.
+        await waitFor(() => expect(reads).toHaveBeenCalledTimes(2));
+      }
+    }
+    if (outcome === "already current" || outcome === "failed")
+      expect(restart).not.toHaveBeenCalled();
+  },
+);
 
 test("clean Settings auto-reloads on workspace refresh and exposes Discard & reload on save conflict", async () => {
   let local = {

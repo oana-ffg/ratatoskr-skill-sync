@@ -25,6 +25,7 @@ pub struct JobStatus {
     pub current_error: Option<String>,
     pub helper_update_error: Option<String>,
     pub desktop_update_error: Option<String>,
+    pub pending_desktop_update: Option<String>,
     pub background_error: Option<String>,
 }
 
@@ -127,6 +128,13 @@ pub fn job_status(settings: &Settings) -> Result<JobStatus> {
             settings,
             "desktop-update-notification.json",
         )?,
+        #[cfg(target_os = "macos")]
+        pending_desktop_update: crate::updates::pending_desktop_update(
+            settings,
+            env!("CARGO_PKG_VERSION"),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        pending_desktop_update: None,
     })
 }
 
@@ -204,8 +212,52 @@ pub fn detect_helper(executable: &Path, search_path: Option<&std::ffi::OsStr>) -
 }
 
 #[cfg(test)]
-mod log_tests {
+mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn job_status_exposes_the_helper_hint_and_survives_invalid_ledger() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let settings = Settings {
+            source: root.join("source"),
+            state_dir: root.join("state"),
+            machine: "test".into(),
+            ..Default::default()
+        };
+        fs::create_dir(&settings.source).unwrap();
+        let path = settings.state_dir.join("test/desktop-update-watchdog.json");
+        let ledger = serde_json::json!({
+            "helper_checks": {
+                "settings": settings.updates,
+                "since": "2026-11-08T12:00:00+01:00",
+                "pending": "999.0.0"
+            }
+        });
+        assert_eq!(job_status(&settings).unwrap().pending_desktop_update, None);
+        atomic_write(&path, &serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert_eq!(
+            job_status(&settings)
+                .unwrap()
+                .pending_desktop_update
+                .as_deref(),
+            Some("999.0.0")
+        );
+        atomic_write(&path, b"broken").unwrap();
+        crate::updates::report_outcome(
+            &settings,
+            Some("Desktop update monitoring failed: invalid ledger"),
+            crate::updates::UpdateKind::Desktop,
+        )
+        .unwrap();
+        let status = job_status(&settings).unwrap();
+        assert_eq!(status.pending_desktop_update, None);
+        assert_eq!(
+            status.desktop_update_error.as_deref(),
+            Some("Desktop update monitoring failed: invalid ledger")
+        );
+    }
 
     #[test]
     fn logs_rotate_at_the_limit_and_keep_one_previous_file() {

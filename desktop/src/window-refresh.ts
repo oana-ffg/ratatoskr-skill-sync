@@ -3,7 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 /** Native visibility covers minimized windows independently of DOM visibility. */
 export function watchWindow(
-  activate: (reason: "focus" | "other") => void,
+  activate: (reason: "focus" | "show" | "poll") => void,
   onerror: (error: unknown) => void,
   options: {
     intervalMs?: number;
@@ -35,7 +35,10 @@ export function watchWindow(
       timer = undefined;
     } else if (!timer) timer = setInterval(() => void check(true), intervalMs);
   }
-  async function check(refresh: boolean, reason: "focus" | "other" = "other") {
+  async function check(
+    refresh: boolean,
+    reason: "focus" | "show" | "poll" = "poll",
+  ) {
     const current = ++revision;
     try {
       const value = native
@@ -44,7 +47,7 @@ export function watchWindow(
       if (disposed || current !== revision) return;
       const shown = value && !visible;
       setVisible(value);
-      if (value && (refresh || shown)) activate(shown ? "other" : reason);
+      if (value && (refresh || shown)) activate(shown ? "show" : reason);
     } catch (error) {
       if (!disposed && current === revision) {
         setVisible(false);
@@ -56,7 +59,9 @@ export function watchWindow(
     track(native.onFocusChanged(({ payload }) => void check(payload, "focus")));
     track(native.onResized(() => void check(false)));
     // The tray explicitly emits after show/unminimize, even if focus is unchanged.
-    track(native.listen("workspace-window-visible", () => void check(true)));
+    track(
+      native.listen("workspace-window-visible", () => void check(true, "show")),
+    );
   } else {
     const focus = () => void check(true, "focus");
     const visibility = () => void check(false);
