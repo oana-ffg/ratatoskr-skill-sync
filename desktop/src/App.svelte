@@ -84,6 +84,7 @@
   let pending = $state<(() => void) | null>(null);
   let closeAfterDiscard = $state(false);
   let reportOpen = $state(false);
+  let reportBusy = $state(false);
   let editor = $state<SkillEditor>();
   let instructions = $state<Instructions>();
   let agents = $state<Agents>();
@@ -296,7 +297,7 @@
   $effect(() => {
     if (isTauri() && ready)
       void api
-        .command("set_desktop_busy", { busy: protectedState() || reportOpen })
+        .command("set_desktop_busy", { busy: protectedState() || reportBusy })
         .catch(fail);
   });
   onMount(() => {
@@ -716,7 +717,10 @@
     </main>
   </div>
 </div>
-<ReportIssue bind:open={reportOpen} />
+<ReportIssue
+  bind:open={reportOpen}
+  onbusychange={(busy) => (reportBusy = busy)}
+/>
 {#if pending}<Dialog
     title="You have unsaved changes"
     onclose={() => {

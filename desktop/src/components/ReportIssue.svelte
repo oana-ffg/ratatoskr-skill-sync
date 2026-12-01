@@ -13,7 +13,10 @@
     type ReportPhase,
   } from "../report-issue";
 
-  let { open = $bindable(false) }: { open: boolean } = $props();
+  let {
+    open = $bindable(false),
+    onbusychange,
+  }: { open: boolean; onbusychange?: (busy: boolean) => void } = $props();
 
   interface Attempt {
     id: string;
@@ -33,7 +36,6 @@
   let phase = $state<ReportPhase | "starting" | "cancelling">();
   let submissionChannel: Channel<ReportPhase> | undefined;
   let submitted = $state(false);
-  let fallback = $state(false);
   let feedback = $state("");
   let actionError = $state("");
   let now = $state(Date.now());
@@ -49,13 +51,18 @@
   });
   const key = $derived(JSON.stringify(details));
   const attempt = $derived(attempts.get(key));
+  const failure = $derived(attempt?.failure);
+  const terminal = $derived(failure?.retry === "not_allowed");
+  const fallback = $derived(failure?.fallback && !phase);
+  const retryStartedAt = $derived(
+    failure?.retry === "allowed" ? attempt?.firstAttempt : null,
+  );
   const expired = $derived(
-    attempt?.firstAttempt != null &&
-      now >= attempt.firstAttempt + RETRY_WINDOW_MS,
+    retryStartedAt != null && now >= retryStartedAt + RETRY_WINDOW_MS,
   );
   const waitSeconds = $derived(Math.ceil(Math.max(0, retryAfter - now) / 1000));
   const clockNeeded = $derived(
-    waitSeconds > 0 || (attempt?.firstAttempt != null && !expired),
+    waitSeconds > 0 || (retryStartedAt != null && !expired),
   );
   const cannotSubmit = $derived(
     !!phase ||
@@ -63,8 +70,18 @@
       (includeLogs && diagnostics === undefined) ||
       expired ||
       waitSeconds > 0 ||
-      attempt?.failure?.retry === "edit_required",
+      terminal ||
+      failure?.retry === "edit_required",
   );
+  const busy = $derived(
+    !!(
+      phase ||
+      (!submitted &&
+        (details.summary || details.message || details.replyTo || includeLogs))
+    ),
+  );
+
+  $effect(() => onbusychange?.(busy));
 
   $effect(() => {
     if (open && !context) {
@@ -118,7 +135,7 @@
     open = false;
     if (submitted) {
       summary = message = replyTo = "";
-      includeLogs = submitted = fallback = false;
+      includeLogs = submitted = false;
       diagnostics = undefined;
       diagnosticError = feedback = actionError = "";
       // Retain a server-imposed wait across drafts during this app session.
@@ -130,12 +147,13 @@
     event.preventDefault();
     now = Date.now();
     if (cannotSubmit) return;
+    const startedAt = now;
     const submittedKey = key;
     const sentDetails = $state.snapshot(details);
     const previous = attempt;
     const current = {
       id: previous?.id ?? reportId(),
-      firstAttempt: previous?.firstAttempt ?? now,
+      firstAttempt: previous?.firstAttempt ?? null,
       failure: null,
     };
     attempts.set(submittedKey, current);
@@ -156,10 +174,7 @@
       const failure = asReportFailure(error);
       if (failure.retry === "cancelled") {
         feedback = failure.message;
-        attempts.set(
-          submittedKey,
-          previous ?? { ...current, firstAttempt: null },
-        );
+        attempts.set(submittedKey, previous ?? current);
       } else {
         const failedAt = Date.now();
         now = failedAt;
@@ -168,8 +183,15 @@
             retryAfter,
             failedAt + failure.retryAfterSeconds * 1000,
           );
-        attempts.set(submittedKey, { ...current, failure });
-        fallback = true;
+        attempts.set(submittedKey, {
+          ...current,
+          firstAttempt:
+            current.firstAttempt ??
+            (failure.fallback && failure.retry === "allowed"
+              ? startedAt
+              : null),
+          failure,
+        });
       }
     } finally {
       submissionChannel = undefined;
@@ -206,10 +228,8 @@
   }
 
   function copyReport() {
-    if (!context) return;
-    const id = attempt?.id ?? reportId();
-    if (!attempt) attempts.set(key, { id, firstAttempt: null, failure: null });
-    const text = copyableReport(context, id, details);
+    if (!context || !attempt) return;
+    const text = copyableReport(context, attempt.id, details);
     void runFallback(
       () => reportApi.copy(text),
       "Report copied.",
@@ -235,11 +255,12 @@
         <fieldset disabled={!!phase}>
           <label>
             Summary <small>Optional</small>
-            <input bind:value={summary} />
+            <input bind:value={summary} maxlength="160" />
           </label>
           <label>
             Description
-            <textarea bind:value={message} rows="5" required></textarea>
+            <textarea bind:value={message} rows="5" maxlength="4000" required
+            ></textarea>
           </label>
           <label>
             Reply email <small>Optional</small>
@@ -248,18 +269,25 @@
               inputmode="email"
               autocomplete="email"
               bind:value={replyTo}
+              maxlength="254"
             />
           </label>
           <label class="diagnostics-toggle">
             <input
               type="checkbox"
               checked={includeLogs}
+              aria-describedby={includeLogs
+                ? "report-diagnostics-hint"
+                : undefined}
               onchange={(event) =>
                 selectDiagnostics(event.currentTarget.checked)}
             />
             Include diagnostic logs
           </label>
           {#if includeLogs}
+            <p class="muted" id="report-diagnostics-hint">
+              Turn this off to omit all diagnostics below.
+            </p>
             {#if diagnostics !== undefined}
               <textarea
                 class="diagnostic-preview"
@@ -272,16 +300,22 @@
             {/if}
           {/if}
         </fieldset>
+        <p class="muted">
+          Always included: {context
+            ? `Ratatoskr ${context.appVersion} · ${context.os}`
+            : "Ratatoskr version and OS/architecture"} (sent to FireFun Games).
+        </p>
         {#if diagnosticError}<p class="error-message" role="alert">
             {diagnosticError}
           </p>{/if}
         {#if expired}
           <p class="error-message" role="alert">
             The 23-hour retry window has ended. The previous report's delivery
-            is unconfirmed. You can copy the report and open GitHub Issues.
+            is unconfirmed. You can copy the report and open public GitHub
+            Issues.
           </p>
-        {:else if attempt?.failure}
-          <p class="error-message" role="alert">{attempt.failure.message}</p>
+        {:else if failure}
+          <p class="error-message" role="alert">{failure.message}</p>
         {/if}
         {#if contextError && fallback}<p class="error-message" role="alert">
             {contextError}
@@ -300,21 +334,28 @@
                   : feedback}
           </p>
         {/if}
-        {#if waitSeconds > 0 && !expired}
+        {#if waitSeconds > 0 && !expired && !terminal}
           <p class="muted">Try again in {waitSeconds} seconds.</p>
         {/if}
+        {#if fallback}
+          <p class="muted">
+            Anything posted on GitHub Issues is publicly visible.
+          </p>
+        {/if}
         <footer class="dialog-actions">
-          <button type="submit" class="primary" disabled={cannotSubmit}>
-            {attempt?.failure?.retry === "allowed"
-              ? "Retry submission"
-              : "Submit report"}
-          </button>
+          {#if !terminal}
+            <button type="submit" class="primary" disabled={cannotSubmit}>
+              {failure?.retry === "allowed"
+                ? "Retry submission"
+                : "Submit report"}
+            </button>
+          {/if}
           {#if phase === "preparing"}
             <button type="button" onclick={cancel}>Cancel preparation</button>
           {:else if !phase}
             <button type="button" onclick={close}>Close</button>
           {/if}
-          {#if fallback && !phase}
+          {#if fallback}
             <button type="button" onclick={copyReport} disabled={!context}
               >Copy Report</button
             >
@@ -338,8 +379,8 @@
                 runFallback(
                   reportApi.openIssues,
                   "",
-                  "Could not open GitHub Issues in your browser.",
-                )}>Open GitHub Issues</button
+                  "Could not open public GitHub Issues in your browser.",
+                )}>Open Public GitHub Issues</button
             >
           {/if}
         </footer>

@@ -1,12 +1,13 @@
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
   within,
 } from "@testing-library/svelte";
 import { Channel } from "@tauri-apps/api/core";
-import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, expect, test, vi } from "vitest";
 import App from "../App.svelte";
 import { RETRY_WINDOW_MS, type ReportPhase } from "../report-issue";
@@ -24,6 +25,7 @@ const unavailable = {
   message: "Issue reporting is temporarily unavailable.",
   retry: "allowed",
   retryAfterSeconds: 0,
+  fallback: true,
 };
 
 function mockReports(
@@ -38,8 +40,10 @@ function mockReports(
 }
 
 afterEach(() => {
+  cleanup();
   clearMocks();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 async function fillDescription(text = "Sync stopped after saving.") {
@@ -49,10 +53,18 @@ async function fillDescription(text = "Sync stopped after saving.") {
 }
 
 test("Report Issue opens from the app top bar and sends a text-only report by default", async () => {
+  vi.stubGlobal("isTauri", true);
+  mockWindows("main");
   const calls = mockReports((name, args) => {
+    if (name === "startup_update" || name === "plugin:window|is_minimized")
+      return false;
+    if (name === "plugin:window|is_visible") return true;
+    if (name.startsWith("plugin:event|")) return 1;
     if (name === "submit_issue_report") return { ok: true, duplicate: false };
     return fixtureIPC(name, args);
   });
+  const busyCalls = () =>
+    calls.mock.calls.filter(([name]) => name === "set_desktop_busy");
   render(App);
   await screen.findByRole("heading", { name: /Skills/ });
   await fireEvent.click(screen.getByRole("button", { name: "Report Issue" }));
@@ -61,10 +73,18 @@ test("Report Issue opens from the app top bar and sends a text-only report by de
     dialog.getByRole("checkbox", { name: "Include diagnostic logs" }),
   ).not.toBeChecked();
   expect(dialog.queryByLabelText("Diagnostic preview")).toBeNull();
+  expect(
+    await dialog.findByText(
+      "Always included: Ratatoskr 0.2.27 · macos/aarch64 (sent to FireFun Games).",
+    ),
+  ).toBeVisible();
+  expect(busyCalls()).toEqual([["set_desktop_busy", { busy: false }]]);
   expect(dialog.getByRole("button", { name: "Submit report" })).toBeDisabled();
   await fillDescription();
+  expect(busyCalls().at(-1)).toEqual(["set_desktop_busy", { busy: true }]);
   await fireEvent.click(dialog.getByRole("button", { name: "Submit report" }));
   expect(await dialog.findByText("Your report was submitted.")).toBeVisible();
+  expect(busyCalls().at(-1)).toEqual(["set_desktop_busy", { busy: false }]);
   expect(calls.mock.calls.some(([name]) => name === "report_diagnostics")).toBe(
     false,
   );
@@ -132,7 +152,7 @@ test("shows the exact diagnostic text and keeps email and diagnostics out of Cop
     text: diagnosticText,
   });
   await fireEvent.click(
-    screen.getByRole("button", { name: "Open GitHub Issues" }),
+    screen.getByRole("button", { name: "Open Public GitHub Issues" }),
   );
   expect(calls.mock.calls.some(([name]) => name === "open_issue_tracker")).toBe(
     true,
@@ -147,6 +167,7 @@ test("uses a stable ID for unchanged details and respects Retry-After even after
         message: "This report is still being delivered.",
         retry: "allowed",
         retryAfterSeconds: 5,
+        fallback: true,
       };
   });
   render(ReportIssue, { open: true });
@@ -214,6 +235,7 @@ test("cancels the preparation and keeps the description ready for another attemp
             message: "Report preparation cancelled.",
             retry: "cancelled",
             retryAfterSeconds: 0,
+            fallback: false,
           });
       });
     }

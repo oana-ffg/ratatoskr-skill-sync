@@ -46,7 +46,7 @@ struct Submission<'a> {
 impl Drop for Submission<'_> {
     fn drop(&mut self) {
         self.cancel.cancel();
-        *self.active.lock().expect("report submission lock") = None;
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -176,7 +176,7 @@ pub(crate) async fn copy_issue_text(app: tauri::AppHandle, text: String) -> Repl
 pub(crate) async fn open_issue_tracker() -> Reply<()> {
     off_main_thread(|| {
         open::that_detached(ISSUES_URL)
-            .map_err(|_| "Could not open GitHub Issues in your browser.".into())
+            .map_err(|_| "Could not open public GitHub Issues in your browser.".into())
     })
     .await
 }

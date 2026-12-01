@@ -91,7 +91,7 @@ fn trim(text: &str) -> &str {
 fn optional_line(value: Option<String>, max: usize, name: &str) -> Result<Option<String>, Failure> {
     let Some(value) = value else { return Ok(None) };
     let trimmed = trim(&value);
-    if value.contains(['\r', '\n']) || trimmed.encode_utf16().count() > max {
+    if trimmed.contains(['\r', '\n']) || trimmed.encode_utf16().count() > max {
         return Err(Failure::edit(format!(
             "{name} must be one line of at most {max} characters."
         )));
@@ -201,6 +201,7 @@ pub(crate) enum Phase {
 enum Retry {
     Allowed,
     EditRequired,
+    NotAllowed,
     Cancelled,
 }
 
@@ -210,6 +211,7 @@ pub(crate) struct Failure {
     message: String,
     retry: Retry,
     retry_after_seconds: u64,
+    fallback: bool,
 }
 
 impl Failure {
@@ -218,6 +220,7 @@ impl Failure {
             message: message.into(),
             retry: Retry::Allowed,
             retry_after_seconds: 0,
+            fallback: false,
         }
     }
 
@@ -233,6 +236,18 @@ impl Failure {
             retry: Retry::Cancelled,
             ..Self::temporary("Report preparation cancelled.")
         }
+    }
+
+    fn terminal(message: impl Into<String>) -> Self {
+        Self {
+            retry: Retry::NotAllowed,
+            ..Self::temporary(message)
+        }
+    }
+
+    fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
     }
 
     fn too_large() -> Self {
@@ -280,11 +295,11 @@ fn failure(status: StatusCode, response: &ErrorResponse, delay: Option<u64>) -> 
             "This report ID has an unresolved attempt with different details. Restore the original details to retry it, or edit the report to send a separate one.",
         ),
         (413, _) => Failure::too_large(),
-        (415, _) => Failure::temporary(
-            "The service did not accept the report format. You can copy the report and open GitHub Issues.",
+        (415, _) => Failure::terminal(
+            "The service did not accept the report format. You can copy the report and open public GitHub Issues.",
         ),
-        (429, "duplicate_report") => Failure::temporary(
-            "An identical report was recently submitted or is still being delivered.",
+        (429, "duplicate_report") => Failure::terminal(
+            "The service already received an identical report. There is no need to resubmit it.",
         ),
         (429, _) => Failure::temporary(
             "The reporting service received too many requests. Try again when the wait ends.",
@@ -299,6 +314,7 @@ fn failure(status: StatusCode, response: &ErrorResponse, delay: Option<u64>) -> 
             "The reporting service returned an unexpected response. Try again later.",
         ),
     };
+    failure.fallback = (status.as_u16(), code) != (429, "duplicate_report");
     failure.retry_after_seconds = delay
         .into_iter()
         .chain(response.retry_after_seconds)
@@ -338,6 +354,7 @@ impl Intake<'_> {
                 Failure::temporary(
                     "Could not reach the reporting service. Check your connection and try again.",
                 )
+                .with_fallback()
             })?;
         let response = read_response(
             response,
@@ -353,19 +370,22 @@ impl Intake<'_> {
                 Failure::temporary(
                     "The reporting service returned an invalid challenge. Try again.",
                 )
+                .with_fallback()
             })?;
         if trim(&challenge.token).is_empty() || challenge.difficulty > 24 {
             return Err(Failure::temporary(
                 "The reporting service returned an invalid challenge. Try again.",
-            ));
+            )
+            .with_fallback());
         }
         // Use server time when available so skew on this computer cannot
         // discard a valid challenge. Start counting from before the GET.
-        let server_time = DateTime::<Utc>::from(response.date.unwrap_or_else(SystemTime::now));
-        let lifetime = (challenge.expires_at - server_time)
-            .to_std()
-            .unwrap_or_default()
-            .min(Duration::from_secs(300));
+        let lifetime = response.date.map_or(Duration::from_secs(270), |date| {
+            (challenge.expires_at - DateTime::<Utc>::from(date))
+                .to_std()
+                .unwrap_or_default()
+                .min(Duration::from_secs(300))
+        });
         Ok(Challenge {
             token: challenge.token,
             difficulty: challenge.difficulty,
@@ -415,9 +435,10 @@ impl Intake<'_> {
             };
             let Some(payload) = payload.filter(|_| Instant::now() < deadline) else {
                 if refreshed_expired {
-                    return Err(Failure::temporary(
-                        "The reporting challenge expired. Try again.",
-                    ));
+                    return Err(
+                        Failure::temporary("The reporting challenge expired. Try again.")
+                            .with_fallback(),
+                    );
                 }
                 refreshed_expired = true;
                 continue;
@@ -470,6 +491,7 @@ fn unknown_delivery() -> Failure {
     Failure::temporary(
         "Delivery could not be confirmed. Check your connection and retry the same report.",
     )
+    .with_fallback()
 }
 
 struct IntakeResponse {
@@ -515,7 +537,7 @@ async fn read_response(
                 body.clear();
                 break;
             }
-            Ok(Some(_)) | Err(_) => return Err(Failure::temporary(read_error)),
+            Ok(Some(_)) | Err(_) => return Err(Failure::temporary(read_error).with_fallback()),
         }
     }
     Ok(IntakeResponse {

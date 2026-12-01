@@ -101,8 +101,11 @@ fn validation_uses_utf16_fields_and_utf8_logs() {
     report.validate().unwrap();
     report.summary = Some("🦀".repeat(81));
     assert!(report.validate().is_err());
-    report.summary = Some("newline\n".into());
+    report.summary = Some("embedded\r\nnewline".into());
     assert!(report.validate().is_err());
+    report.summary = Some("\r\ntrimmed\r\n".into());
+    report.validate().unwrap();
+    assert_eq!(report.summary.as_deref(), Some("trimmed"));
     report.message.push('x');
     assert!(report.validate().is_err());
     report.message = "\u{feff} \n".into();
@@ -171,12 +174,17 @@ fn served(status: u16, body: Value) -> Served {
 }
 
 fn serve_challenge(token: &str, expires_in: i64) -> Served {
-    served(
-        200,
-        json!({
-            "token": token, "difficulty": 0, "expiresAt": Utc::now() + chrono::Duration::seconds(expires_in),
-        }),
-    )
+    let server_date = "Thu, 01 Jan 2004 00:00:00 GMT";
+    let issued_at = DateTime::<Utc>::from(httpdate::parse_http_date(server_date).unwrap());
+    Served {
+        date: Some(server_date),
+        ..served(
+            200,
+            json!({
+                "token": token, "difficulty": 0, "expiresAt": issued_at + chrono::Duration::seconds(expires_in),
+            }),
+        )
+    }
 }
 
 fn serve_error(status: u16, error: &str) -> Served {
@@ -206,6 +214,7 @@ fn exchange(replies: Vec<Served>, report: ReportDraft) -> (Result<Receipt, Failu
                     Err(error) => panic!("missing expected HTTP request: {error}"),
                 }
             };
+            socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
@@ -346,20 +355,28 @@ fn handles_receipts_and_invalid_challenges_without_false_success() {
 fn challenge_expiry_uses_server_date_when_the_local_clock_differs() {
     let (result, _) = exchange(
         vec![
+            serve_challenge("issued", 300),
+            served(201, json!({"ok": true, "reportId": ID})),
+        ],
+        draft(),
+    );
+    assert!(result.unwrap().ok);
+}
+
+#[test]
+fn missing_server_date_allows_proof_when_the_local_clock_is_ahead() {
+    let (result, requests) = exchange(
+        vec![
             Served {
-                date: Some("Thu, 01 Jan 2004 00:00:00 GMT"),
-                ..served(
-                    200,
-                    json!({
-                        "token": "issued", "difficulty": 0, "expiresAt": "2004-01-01T00:05:00Z",
-                    }),
-                )
+                date: None,
+                ..serve_challenge("issued", 300)
             },
             served(201, json!({"ok": true, "reportId": ID})),
         ],
         draft(),
     );
     assert!(result.unwrap().ok);
+    assert!(requests[1].line.starts_with("POST /v1/reports "));
 }
 
 #[test]
@@ -409,7 +426,7 @@ fn handles_response_errors_and_honors_delay_without_background_retries() {
             415,
             "unsupported_media_type",
             None,
-            Retry::Allowed,
+            Retry::NotAllowed,
             0,
             "report format",
         ),
@@ -425,9 +442,9 @@ fn handles_response_errors_and_honors_delay_without_background_retries() {
             429,
             "duplicate_report",
             Some(300),
-            Retry::Allowed,
+            Retry::NotAllowed,
             300,
-            "identical report",
+            "already received an identical report",
         ),
         (
             502,
@@ -454,6 +471,7 @@ fn handles_response_errors_and_honors_delay_without_background_retries() {
         let error = result.unwrap_err();
         assert_eq!(error.retry, retry);
         assert_eq!(error.retry_after_seconds, delay);
+        assert_eq!(error.fallback, code != "duplicate_report");
         assert!(error.message.contains(text));
     }
     let (result, _) = exchange(
@@ -480,13 +498,12 @@ fn validates_before_get_and_reports_network_failure_without_retrying() {
             ..draft()
         },
     );
-    assert_eq!(result.unwrap_err().retry, Retry::EditRequired);
+    let error = result.unwrap_err();
+    assert_eq!(error.retry, Retry::EditRequired);
+    assert!(!error.fallback);
     assert!(requests.is_empty());
     let (result, _) = exchange(vec![serve_challenge("first", 300)], draft());
-    assert!(
-        result
-            .unwrap_err()
-            .message
-            .contains("Delivery could not be confirmed")
-    );
+    let error = result.unwrap_err();
+    assert!(error.message.contains("Delivery could not be confirmed"));
+    assert!(error.fallback);
 }

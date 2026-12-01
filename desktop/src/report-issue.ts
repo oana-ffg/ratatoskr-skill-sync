@@ -19,8 +19,9 @@ export interface ReportDetails {
 export type ReportPhase = "preparing" | "sending";
 export interface ReportFailure {
   message: string;
-  retry: "allowed" | "edit_required" | "cancelled";
+  retry: "allowed" | "edit_required" | "not_allowed" | "cancelled";
   retryAfterSeconds: number;
+  fallback: boolean;
 }
 
 export const reportApi = {
@@ -68,22 +69,27 @@ export function asReportFailure(error: unknown): ReportFailure {
     "retry" in error &&
     (error.retry === "allowed" ||
       error.retry === "edit_required" ||
+      error.retry === "not_allowed" ||
       error.retry === "cancelled") &&
     "retryAfterSeconds" in error &&
     typeof error.retryAfterSeconds === "number" &&
     Number.isFinite(error.retryAfterSeconds) &&
-    error.retryAfterSeconds >= 0
+    error.retryAfterSeconds >= 0 &&
+    "fallback" in error &&
+    typeof error.fallback === "boolean"
   ) {
     return {
       message: error.message,
       retry: error.retry,
       retryAfterSeconds: error.retryAfterSeconds,
+      fallback: error.fallback,
     };
   }
   return {
     message: "Delivery could not be confirmed. Retry the same report.",
     retry: "allowed",
     retryAfterSeconds: 0,
+    fallback: false,
   };
 }
 
