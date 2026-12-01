@@ -1,6 +1,6 @@
 {
   "name": "ratatoskr-skill-sync-desktop",
-  "version": "0.2.27",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {

@@ -44,6 +44,12 @@ sync becomes stale. The local watchdog must distinguish an intentional **Quit**
 or disabled login startup from a crash; an external monitor needs an explicitly
 configured destination. Neither is installed by this change.
 
+## v0.3.0 release notes
+
+- **Report an issue from the desktop app.** Choose **Report Issue** to send a report to FireFun Games. Reports include the app version and OS/architecture. Diagnostic logs are off by default, and you can preview them before choosing to share them. If sending fails, you can copy the report and open the public GitHub Issues page.
+- **See fresh status on focus.** Returning to the desktop window refreshes status and reloads editors without unsaved changes.
+- **Install macOS updates while the window is idle.** With automatic updates enabled, Ratatoskr can install and restart while an open window is out of focus and has no unsaved changes.
+
 ## v0.2.27 release notes
 
 - **Open editors pick up changes on disk automatically.** Skills, global instructions, Agents & machines and Settings reload on workspace refresh or window focus when there are no unsaved edits. Drafts stay in place while you edit.
