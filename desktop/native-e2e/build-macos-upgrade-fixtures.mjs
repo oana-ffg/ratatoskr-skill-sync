@@ -23,13 +23,7 @@ function build(version, bundles) {
       "e2e-webdriver",
       ...(bundles ? ["--bundles", "app"] : ["--no-bundle"]),
       "--config",
-      JSON.stringify({
-        version,
-        build: {
-          beforeBuildCommand:
-            "npm run prepare:helper -- --debug && npm run build",
-        },
-      }),
+      JSON.stringify({ version }),
     ],
     { cwd: desktop, stdio: "inherit" },
   );

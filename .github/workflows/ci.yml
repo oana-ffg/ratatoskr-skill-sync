@@ -67,10 +67,23 @@ jobs:
       - run: npm run build
         working-directory: desktop
       - run: cargo test --locked --workspace
-      - run: npm run prepare:helper -- --debug
-        working-directory: desktop
-      - run: cargo clippy --locked -p ratatoskr-desktop -- -D warnings
-      - run: cargo build --locked -p ratatoskr-desktop
+      - name: Desktop builds must leave the workspace CLI intact
+        shell: bash
+        run: |
+          triple=$(rustc --print host-tuple)
+          ext=""
+          if [[ "$triple" == *windows* ]]; then ext=.exe; fi
+          cli="target/debug/ratatoskr$ext"
+          before=$(git hash-object "$cli")
+          mkdir -p desktop/src-tauri/binaries
+          echo stale > "desktop/src-tauri/binaries/ratatoskr-$triple$ext"
+          cargo clippy --locked -p ratatoskr-desktop -- -D warnings
+          test "$(git hash-object "$cli")" = "$before"
+          cargo build --locked -p ratatoskr-desktop
+          test "$(git hash-object "$cli")" = "$before"
+          TAURI_ENV_TARGET_TRIPLE="$triple" TAURI_CONFIG='{"bundle":{"externalBin":["binaries/ratatoskr"]}}' \
+            cargo test --locked -p ratatoskr-desktop --no-run
+          test "$(git hash-object "$cli")" = "$before"
       - name: Bundle macOS app
         if: runner.os == 'macOS'
         run: npm run tauri -- build --bundles app

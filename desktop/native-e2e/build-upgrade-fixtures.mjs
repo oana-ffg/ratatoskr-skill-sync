@@ -24,9 +24,6 @@ const bundle = join(root, "target/debug/bundle/nsis");
 function build(version, failing, bundles) {
   const configuration = {
     version,
-    build: {
-      beforeBuildCommand: "npm run prepare:helper -- --debug && npm run build",
-    },
     ...(failing
       ? {
           bundle: {
@@ -90,7 +87,3 @@ execFileSync(
   ],
   { cwd: root, stdio: "inherit" },
 );
-execFileSync("cargo", ["build", "--locked", "-p", "ratatoskr-skill-sync"], {
-  cwd: root,
-  stdio: "inherit",
-});
