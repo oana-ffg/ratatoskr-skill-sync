@@ -46,9 +46,13 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
             source.to_str().unwrap(),
             "--machine",
             "test",
+            "--state-dir",
+            root.join("state").to_str().unwrap(),
         ],
     ));
 
+    let settings = ratatoskr_core::load(&root.join("config.toml")).unwrap();
+    assert_eq!(settings.state_dir, root.join("state"));
     (temporary, root, source)
 }
 

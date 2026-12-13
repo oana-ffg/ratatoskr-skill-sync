@@ -73,7 +73,11 @@ The isolated supervisor behavior tests in
 touching the installed app: they use fake child processes and temporary files
 to exercise installer failure, timeout, rollback, reporting failure and restart.
 
-`cargo test --workspace` and non-bundling Cargo checks do not need a prebuilt helper. When it is absent, the build excludes the sidecar from that non-bundling build and reports how to prepare it. macOS background jobs require the real CLI (`npm run prepare:helper -- --debug` from `desktop/`). Windows tray sync calls the core directly. Native packaging still requires and bundles the real CLI; the Tauri CLI prepares it automatically. Rust's platform prerequisites still apply to workspace tests.
+Cargo owns the standalone CLI next to the desktop executable. Desktop builds
+and workspace tests ignore staged sidecars. Tauri dev builds the local CLI for
+macOS background jobs, and the bundle hook prepares the helper for the selected
+target and profile immediately before packaging. Windows tray sync calls the
+core directly. Rust's platform prerequisites still apply to workspace tests.
 
 For changes to Windows-only desktop code, also compile the Windows cfg paths before pushing. Install the target once, then run these commands from the repository root and from `desktop/src-tauri/`:
 

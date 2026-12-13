@@ -2,9 +2,6 @@
   "bundle": {
     "targets": [
       "nsis"
-    ],
-    "externalBin": [
-      "binaries/ratatoskr"
     ]
   },
   "app": {

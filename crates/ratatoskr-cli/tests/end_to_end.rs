@@ -187,6 +187,7 @@ impl Workspace {
         // Keep every sync offline and deterministic: the helper's automatic
         // self-update would otherwise query the public release endpoint.
         let mut settings = ratatoskr_core::load(&deployment.config).unwrap();
+        assert_eq!(settings.state_dir, deployment.state);
         settings.updates.automatic = false;
         ratatoskr_core::save(&deployment.config, &settings).unwrap();
         deployment
