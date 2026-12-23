@@ -325,6 +325,57 @@ fn deployments_render_profile_differences_and_follow_published_changes() {
     );
 }
 
+/// A symlink on PATH into the app bundle, as Homebrew-style installs and users create.
+/// Self-replacement follows it, which would update the bundled helper without its app.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_symlinked_bundled_helper_checks_the_apps_version_and_never_updates_itself() {
+    let workspace = Workspace::new();
+    let alpha = workspace.deploy("alpha");
+    let mut settings = ratatoskr_core::load(&alpha.config).unwrap();
+    settings.updates.automatic = true;
+    settings.updates.time = "00:00".into();
+    // Refused at once, so the attempt is recorded without leaving this machine.
+    settings.updates.endpoint = Some("https://127.0.0.1:1/latest.json".into());
+    ratatoskr_core::save(&alpha.config, &settings).unwrap();
+
+    let contents = workspace.root.join("Ratatoskr.app/Contents");
+    fs::create_dir_all(contents.join("MacOS")).unwrap();
+    let helper = contents.join("MacOS/ratatoskr");
+    fs::copy(env!("CARGO_BIN_EXE_ratatoskr"), &helper).unwrap();
+    let link = workspace.root.join("ratatoskr");
+    std::os::unix::fs::symlink(&helper, &link).unwrap();
+    let sync = || {
+        let output = Command::new(&link)
+            .env("HOME", &workspace.root)
+            .arg("--config")
+            .arg(&alpha.config)
+            .arg("sync")
+            .output()
+            .unwrap();
+        String::from_utf8(output.stderr).unwrap()
+    };
+
+    // The app's version, not the helper's, is what the check compares.
+    let error = sync();
+    assert!(error.contains("Info.plist"), "{error}");
+
+    fs::write(
+        contents.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+        <key>CFBundleShortVersionString</key><string>0.2.27</string></dict></plist>"#,
+    )
+    .unwrap();
+    let error = sync();
+    assert!(error.contains("Desktop update check failed"), "{error}");
+    let state = alpha.state.join("alpha");
+    assert!(state.join("desktop-update-watchdog.json").is_file());
+    assert!(
+        !state.join("helper-update.json").exists(),
+        "a bundled helper must never attempt a standalone update"
+    );
+}
+
 #[test]
 fn hand_edits_block_sync_until_explicitly_resolved() {
     let workspace = Workspace::new();

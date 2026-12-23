@@ -671,7 +671,7 @@ fn run() -> Result<i32> {
                 }
             );
             println!(
-                "The app checks within seconds, installs any newer signed release once no edits or operations are in progress, and restarts hidden. Run `ratatoskr update --desktop --status` for the result."
+                "The app checks within seconds, installs any newer signed release once no edits or operations are in progress, and restarts. Run `ratatoskr update --desktop --status` for the result."
             );
         }
         Action::Update {

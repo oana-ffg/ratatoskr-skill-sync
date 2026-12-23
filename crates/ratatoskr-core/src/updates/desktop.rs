@@ -79,7 +79,8 @@ const RESPONSE_FILE: &str = "desktop-update-response.json";
 const INSTANCE_LOCK: &str = "desktop-instance.lock";
 const INSTANCE_FILE: &str = "desktop-instance.json";
 
-fn same_app(a: &std::path::Path, b: &std::path::Path) -> bool {
+/// Whether two paths name the same app, also through a symlinked folder.
+pub fn same_app(a: &std::path::Path, b: &std::path::Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -191,7 +192,7 @@ pub struct QueuedDesktopUpdate {
 /// to carry it out. The app is started directly rather than through the OS launcher,
 /// so no window opens and the app is neither activated nor reopened.
 pub fn queue_desktop_update() -> Result<QueuedDesktopUpdate> {
-    let desktop = desktop_beside(&std::env::current_exe()?)?;
+    let desktop = desktop_beside(&helper_executable()?)?;
     let data = desktop_data_dir()?;
     let running = running_desktop(&data)?;
     if let Some(running) = &running {

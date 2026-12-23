@@ -71,7 +71,7 @@ impl State {
     fn pending(&self, settings: &crate::Settings) -> Option<&str> {
         self.helper_checks
             .as_ref()
-            .filter(|checks| checks.settings == settings.updates)?
+            .filter(|checks| checks.settings.same_checks(&settings.updates))?
             .pending
             .as_deref()
     }
@@ -114,7 +114,7 @@ pub fn clear_pending_desktop_update(settings: &crate::Settings, expected: &str) 
 
 #[cfg(target_os = "macos")]
 pub(crate) fn helper_desktop_tick(settings: &crate::Settings) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = helper_executable()?;
     // In-process desktop/library calls do not own helper checks.
     if exe.file_stem().is_none_or(|name| name != "ratatoskr") {
         return Ok(());
@@ -127,12 +127,29 @@ pub(crate) fn helper_desktop_tick(settings: &crate::Settings) -> Result<()> {
         settings,
         &data,
         &exe,
-        env!("CARGO_PKG_VERSION"),
+        || installed_app_version(&exe),
         chrono::Local::now().fixed_offset(),
-        || check(&settings.updates, env!("CARGO_PKG_VERSION")),
+        |version| check(&settings.updates, version),
         || running_desktop(&data),
         start_desktop_hidden,
     )
+}
+
+/// The version of the app bundle around this helper. The helper's own version cannot stand
+/// in for it: a helper replaced on its own would report an outdated app as current.
+fn installed_app_version(helper: &Path) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Info {
+        #[serde(rename = "CFBundleShortVersionString")]
+        version: String,
+    }
+    let path = helper
+        .parent()
+        .and_then(Path::parent)
+        .context("Bundled helper has no app bundle")?
+        .join("Info.plist");
+    let info: Info = plist::from_file(&path).with_context(|| format!("Read {}", path.display()))?;
+    Ok(info.version)
 }
 
 fn clear_monitoring(settings: &crate::Settings) -> Result<()> {
@@ -149,9 +166,9 @@ fn tick(
     settings: &crate::Settings,
     data: &Path,
     exe: &Path,
-    version: &str,
+    version: impl FnOnce() -> Result<String>,
     now: Time,
-    check: impl FnOnce() -> Result<Option<Release>>,
+    check: impl FnOnce(&str) -> Result<Option<Release>>,
     running: impl FnOnce() -> Result<Option<PathBuf>>,
     spawn: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
@@ -162,6 +179,7 @@ fn tick(
     let mut failure = None;
     let mut verified_current = false;
     let result = (|| -> Result<Option<String>> {
+        let version = version()?;
         let stored = read_ledger(&path)?;
         let mut state: State = stored
             .as_deref()
@@ -171,7 +189,7 @@ fn tick(
         if state
             .helper_checks
             .as_ref()
-            .is_none_or(|s| s.settings != settings.updates)
+            .is_none_or(|checks| !checks.settings.same_checks(&settings.updates))
         {
             state.helper_checks = Some(Checks::new(&settings.updates, now));
         }
@@ -182,7 +200,7 @@ fn tick(
             checks.attempt = Some(now);
             // Persist before networking so failed/crashed attempts cannot run each minute.
             crate::config::atomic_write(&path, &serde_json::to_vec(&state)?)?;
-            let checked = check();
+            let checked = check(&version);
             let checks = state.helper_checks.as_mut().expect("initialized checks");
             match checked {
                 Ok(release) => {

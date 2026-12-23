@@ -245,7 +245,11 @@ export interface LocalSettings {
   projects: string[];
   alert_command: string[];
   deploy_branch: string;
-  updates: Table & { automatic: boolean; time: string };
+  updates: Table & {
+    automatic: boolean;
+    time: string;
+    restart_open_app: boolean;
+  };
   alert?: AlertSettings | null;
 }
 export interface Resolution {

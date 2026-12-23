@@ -446,8 +446,42 @@ mod tests {
 
 /// Carry visibility across the installer's own relaunch, which can retain stale
 /// command-line arguments from an earlier login launch.
-pub fn save_restart_mode(path: &std::path::Path, hidden: bool) -> Result<()> {
-    atomic_write(path, &serde_json::to_vec(&hidden)?)
+/// How a relaunched desktop app presents itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LaunchMode {
+    Hidden,
+    Focused,
+    /// Reopen the window without taking focus from the app in use.
+    Unfocused,
+}
+
+impl LaunchMode {
+    fn from_argument(background: bool) -> Self {
+        if background {
+            Self::Hidden
+        } else {
+            Self::Focused
+        }
+    }
+}
+
+fn parse_restart_mode(bytes: &[u8]) -> Result<LaunchMode> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Mode(LaunchMode),
+        /// Written by 0.3.0 and earlier just before relaunching as this version.
+        Hidden(bool),
+    }
+    Ok(match serde_json::from_slice(bytes)? {
+        Saved::Mode(mode) => mode,
+        Saved::Hidden(hidden) => LaunchMode::from_argument(hidden),
+    })
+}
+
+pub fn save_restart_mode(path: &std::path::Path, mode: LaunchMode) -> Result<()> {
+    atomic_write(path, &serde_json::to_vec(&mode)?)
 }
 pub fn clear_restart_mode(path: &std::path::Path) -> Result<()> {
     no_symlinks(path)?;
@@ -456,45 +490,50 @@ pub fn clear_restart_mode(path: &std::path::Path) -> Result<()> {
     }
     Ok(())
 }
-/// The launch visibility `consume_restart_mode` will choose, without consuming the intent.
-pub fn peek_restart_mode(path: &std::path::Path, background_argument: bool) -> Result<bool> {
+/// The launch mode `consume_restart_mode` will choose, without consuming the intent.
+pub fn peek_restart_mode(path: &std::path::Path, background_argument: bool) -> Result<LaunchMode> {
     no_symlinks(path)?;
     if !path.try_exists()? {
-        return Ok(background_argument);
+        return Ok(LaunchMode::from_argument(background_argument));
     }
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    parse_restart_mode(&fs::read(path)?)
 }
-pub fn consume_restart_mode(path: &std::path::Path, background_argument: bool) -> Result<bool> {
-    no_symlinks(path)?;
-    if !path.try_exists()? {
-        return Ok(background_argument);
-    }
-    let hidden = serde_json::from_slice(&fs::read(path)?)?;
-    fs::remove_file(path)?;
-    Ok(hidden)
+pub fn consume_restart_mode(
+    path: &std::path::Path,
+    background_argument: bool,
+) -> Result<LaunchMode> {
+    let mode = peek_restart_mode(path, background_argument)?;
+    clear_restart_mode(path)?;
+    Ok(mode)
 }
 
 #[cfg(test)]
 mod restart_tests {
     use super::*;
     #[test]
-    fn hidden_restart_and_foreground_reopen_override_old_arguments_once() {
+    fn a_saved_restart_mode_overrides_old_arguments_once() {
+        use LaunchMode::{Focused, Hidden, Unfocused};
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("app/restart.json");
-        assert!(!consume_restart_mode(&path, false).unwrap());
-        assert!(consume_restart_mode(&path, true).unwrap());
-        save_restart_mode(&path, true).unwrap();
-        // Peeking (to decide launch activation) leaves the one-shot intent in place.
-        assert!(peek_restart_mode(&path, false).unwrap());
-        assert!(consume_restart_mode(&path, false).unwrap());
-        assert!(!path.exists());
-        save_restart_mode(&path, false).unwrap();
-        assert!(!consume_restart_mode(&path, true).unwrap());
-        assert!(consume_restart_mode(&path, true).unwrap());
-        save_restart_mode(&path, true).unwrap();
+        assert_eq!(consume_restart_mode(&path, false).unwrap(), Focused);
+        assert_eq!(consume_restart_mode(&path, true).unwrap(), Hidden);
+        for mode in [Hidden, Focused, Unfocused] {
+            for argument in [false, true] {
+                save_restart_mode(&path, mode).unwrap();
+                // Peeking (to decide launch activation) leaves the one-shot intent in place.
+                assert_eq!(peek_restart_mode(&path, argument).unwrap(), mode);
+                assert_eq!(consume_restart_mode(&path, argument).unwrap(), mode);
+                assert!(!path.exists());
+            }
+        }
+        // A 0.3.0 predecessor saves only whether to stay hidden.
+        for (saved, mode) in [("true", Hidden), ("false", Focused)] {
+            fs::write(&path, saved).unwrap();
+            assert_eq!(consume_restart_mode(&path, false).unwrap(), mode);
+        }
+        save_restart_mode(&path, Hidden).unwrap();
         clear_restart_mode(&path).unwrap();
-        assert!(!consume_restart_mode(&path, false).unwrap());
-        save_restart_mode(&path, true).unwrap();
+        assert_eq!(consume_restart_mode(&path, false).unwrap(), Focused);
         fs::write(&path, "invalid").unwrap();
         assert!(consume_restart_mode(&path, false).is_err());
         assert!(path.exists(), "Invalid intent must remain inspectable");

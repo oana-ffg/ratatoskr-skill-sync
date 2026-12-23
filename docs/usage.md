@@ -160,11 +160,12 @@ Official GitHub Releases and the trusted public signing key are built into both 
 [updates]
 automatic = true
 time = "00:00"
+restart_open_app = true  # macOS only
 ```
 
 On Windows, **Open at login** uses Tauri autostart and defaults off; owned-task migration enables it to retain logon sync. On macOS the toggle is retired. Each launch disables any old login entry and reports cleanup failures. Closing the window quits the app, after the unsaved-changes prompt when needed. Background sync uses the independent launchd helper.
 
-On macOS, the bundled launchd helper owns automatic updates. After the latest local nightly slot it checks once, catching up after sleep. Failed checks retry hourly; a successful check avoids networking until the next slot. A newer release stays pending while the app is open. After the window closes, a later helper tick starts a windowless updater, installs the signed bundle including its helper, and exits. Install attempts are at least one hour apart. Automatic updates require Background sync; Settings still offers manual Check/Install without it. Interactive launch never waits for a network check.
+On macOS, the bundled launchd helper owns automatic updates. After the latest local nightly slot it checks once, catching up after sleep. Failed checks retry hourly; a successful check avoids networking until the next slot. The check compares the version of the installed app, not of the helper, and a `ratatoskr` symlink into the app bundle counts as the bundled helper: it never updates itself separately. If the app is open, it installs the update, restarts and reopens its window in the background as soon as it is not in focus and has no unsaved edits, open dialogs or running operations. Turn off **Restart to update when Ratatoskr isn’t in focus** to keep a newer release pending until you close the window. With the window closed, a later helper tick starts a windowless updater, installs the signed bundle including its helper, and exits. Install attempts are at least one hour apart. Automatic updates require Background sync; Settings still offers manual Check/Install without it. Interactive launch never waits for a network check.
 
 On Windows, the resident Rust scheduler reevaluates the local clock every minute. The first startup catches up before editing. Later window opens use current job status rather than replaying that startup result. A missed window opens one persisted hour for installation. This may relaunch during the daytime once unsaved edits and operations are clear. Busy retries never extend that hour. Attempts, successes and pending updates persist across launches.
 

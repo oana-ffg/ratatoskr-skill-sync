@@ -309,6 +309,18 @@
             bind:value={settings.updates.time}
           /></label
         >
+        {#if runtimeOS === "macos"}<label class="checkbox-label"
+            ><input
+              type="checkbox"
+              disabled={!settings.updates.automatic}
+              bind:checked={settings.updates.restart_open_app}
+            /><span
+              >Restart to update when Ratatoskr isn’t in focus <small
+                >The window reopens in the background. When off, updates wait
+                until you close it.</small
+              ></span
+            ></label
+          >{/if}
       {:else}<p class="muted">
           Automatic updates are {updates.automatic ? "on" : "off"}. Nightly
           time: {updates.time} local time. Connect a workspace to customize the schedule.

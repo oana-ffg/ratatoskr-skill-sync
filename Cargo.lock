@@ -3679,7 +3679,7 @@ dependencies = [
 
 [[package]]
 name = "ratatoskr-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3689,6 +3689,7 @@ dependencies = [
  "fs2",
  "libc",
  "minisign-verify 0.2.5",
+ "plist",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
@@ -3710,13 +3711,15 @@ dependencies = [
 
 [[package]]
 name = "ratatoskr-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
  "dunce",
  "httpdate",
  "libc",
+ "objc2",
+ "objc2-app-kit",
  "open",
  "ratatoskr-core",
  "regex",
@@ -3743,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "ratatoskr-skill-sync"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",

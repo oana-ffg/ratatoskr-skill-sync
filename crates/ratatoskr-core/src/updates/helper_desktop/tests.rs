@@ -20,9 +20,9 @@ fn run(
         settings,
         data,
         &exe(),
-        "0.2.21",
+        || Ok("0.2.21".into()),
         now,
-        check,
+        |_| check(),
         || Ok(Some(exe().with_file_name("ratatoskr-desktop"))),
         |_| panic!("app is running"),
     )
@@ -32,6 +32,45 @@ fn ledger(settings: &crate::Settings) -> PathBuf {
 }
 fn error(settings: &crate::Settings) -> Option<String> {
     crate::job_status(settings).unwrap().desktop_update_error
+}
+#[test]
+fn a_newer_helper_does_not_hide_that_its_app_is_outdated() {
+    let temp = tempfile::tempdir().unwrap();
+    let contents = temp.path().join("Ratatoskr.app/Contents");
+    std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+    let helper = contents.join("MacOS/ratatoskr");
+    assert!(installed_app_version(&helper).is_err());
+    std::fs::write(
+        contents.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+        <key>CFBundleShortVersionString</key><string>0.0.1</string></dict></plist>"#,
+    )
+    .unwrap();
+    let version = installed_app_version(&helper).unwrap();
+    assert_eq!(version, "0.0.1");
+
+    // The release this helper already runs is still an update for the app around it.
+    let settings = alert_settings(&temp);
+    let mut launched = false;
+    tick(
+        &settings,
+        &dunce::canonicalize(temp.path()).unwrap().join("app-data"),
+        &exe(),
+        || Ok(version.clone()),
+        clock("2026-12-23T00:00:32+01:00"),
+        |_| {
+            let mut release = release()?.unwrap();
+            release.version = env!("CARGO_PKG_VERSION").into();
+            Ok(Some(release))
+        },
+        || Ok(None),
+        |_| {
+            launched = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(launched, "the app must be asked to install the update");
 }
 #[test]
 fn pending_hint_requires_matching_automatic_settings_and_newer_semver() {
@@ -69,6 +108,46 @@ fn pending_hint_requires_matching_automatic_settings_and_newer_semver() {
     let settled: State =
         serde_json::from_slice(&std::fs::read(ledger(&settings)).unwrap()).unwrap();
     assert_eq!(settled.helper_checks.unwrap().success, Some(now));
+}
+
+#[test]
+fn changing_how_the_app_restarts_keeps_the_pending_update_and_its_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = alert_settings(&temp);
+    let data = dunce::canonicalize(temp.path()).unwrap();
+    let now = clock("2026-11-08T12:00:00+01:00");
+    run(&settings, &data, now, release).unwrap();
+    settings.updates.restart_open_app = !settings.updates.restart_open_app;
+    assert_eq!(
+        pending_desktop_update(&settings, "0.2.21").as_deref(),
+        Some("999.0.0")
+    );
+    let original = std::fs::read(ledger(&settings)).unwrap();
+    run(&settings, &data, now + chrono::Duration::minutes(1), || {
+        panic!("this slot was already checked")
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(ledger(&settings)).unwrap(), original);
+}
+
+#[test]
+fn an_unreadable_app_bundle_alerts_instead_of_silently_stopping_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings = alert_settings(&temp);
+    let result = tick(
+        &settings,
+        &dunce::canonicalize(temp.path()).unwrap(),
+        &exe(),
+        || installed_app_version(&exe()),
+        clock("2026-11-08T12:00:00+01:00"),
+        |_| panic!("the installed version is unknown"),
+        || panic!("the installed version is unknown"),
+        |_| panic!("the installed version is unknown"),
+    );
+    assert!(result.is_err());
+    let alert = error(&settings).unwrap();
+    assert!(alert.starts_with(MONITORING_FAILED), "{alert}");
+    assert!(alert.contains("Info.plist"), "{alert}");
 }
 
 #[cfg(unix)]
@@ -264,9 +343,9 @@ fn automatic_off_and_standalone_ignore_desktop_state_and_clear_stale_monitoring(
             &settings,
             &dunce::canonicalize(temp.path()).unwrap(),
             &executable,
-            "0.2.21",
+            || panic!("the bundle is not read"),
             clock("2026-11-08T12:00:00+01:00"),
-            || panic!("disabled or standalone"),
+            |_| panic!("disabled or standalone"),
             || panic!("no process probes"),
             |_| panic!("no spawn"),
         )
@@ -315,9 +394,9 @@ fn pending_defers_launches_once_reuses_unanswered_request_and_alerts_after_hour(
             &settings,
             &data,
             &exe(),
-            "0.2.21",
+            || Ok("0.2.21".into()),
             time,
-            || panic!("already checked"),
+            |_| panic!("already checked"),
             || Ok(None),
             |_| Ok(()),
         )
@@ -328,9 +407,9 @@ fn pending_defers_launches_once_reuses_unanswered_request_and_alerts_after_hour(
         &settings,
         &data,
         &exe(),
-        "0.2.21",
+        || Ok("0.2.21".into()),
         now + chrono::Duration::minutes(1),
-        || panic!("checked"),
+        |_| panic!("checked"),
         || panic!("not due"),
         |_| panic!("hourly pacing"),
     )
@@ -360,9 +439,9 @@ fn pending_defers_launches_once_reuses_unanswered_request_and_alerts_after_hour(
         &settings,
         &data,
         &exe(),
-        "999.0.0",
+        || Ok("999.0.0".into()),
         now + chrono::Duration::hours(2),
-        || panic!("same slot"),
+        |_| panic!("same slot"),
         || panic!("updated"),
         |_| panic!("updated"),
     )
@@ -378,9 +457,9 @@ fn launch_failure_is_visible_immediately_and_a_hung_running_installer_is_visible
         &settings,
         &dunce::canonicalize(temp.path()).unwrap(),
         &exe(),
-        "0.2.21",
+        || Ok("0.2.21".into()),
         now,
-        release,
+        |_| release(),
         || Ok(None),
         |_| anyhow::bail!("cannot execute app"),
     )

@@ -185,6 +185,27 @@ test.each([false, true])(
   },
 );
 
+test("macOS offers the restart-when-unfocused toggle only with automatic updates", async () => {
+  mockIPC((cmd, args) =>
+    cmd === "runtime_platform"
+      ? "macos"
+      : fixtureIPC(cmd, args as Record<string, unknown>),
+  );
+  render(Settings, {
+    workspace: fixture.workspace,
+    onupdate: vi.fn(),
+    onerror: vi.fn(),
+    ondirty: vi.fn(),
+  });
+  const restart = await screen.findByLabelText(/Restart to update when/);
+  expect(restart).toBeChecked();
+  expect(restart).toBeEnabled();
+  await fireEvent.click(
+    screen.getByLabelText("Check for updates automatically"),
+  );
+  expect(restart).toBeDisabled();
+});
+
 test.each(["windows", "linux"])(
   "%s runtime never shows the macOS login warning for a macOS profile",
   async (platform) => {
@@ -205,6 +226,7 @@ test.each(["windows", "linux"])(
       ondirty: vi.fn(),
     });
     await screen.findByLabelText("Open Ratatoskr at login");
+    expect(screen.queryByLabelText(/Restart to update when/)).toBeNull();
     expect(
       screen.queryByText(/Automatic desktop updates can only run/),
     ).toBeNull();

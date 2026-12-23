@@ -44,6 +44,12 @@ sync becomes stale. The local watchdog must distinguish an intentional **Quit**
 or disabled login startup from a crash; an external monitor needs an explicitly
 configured destination. Neither is installed by this change.
 
+## v0.4.0 release notes
+
+- **An open Mac app now updates as soon as you are not using it.** After the nightly check finds a release, Ratatoskr installs it, restarts and reopens its window in the background the next time the app is not in focus and has no unsaved edits, open dialogs or running operations. It no longer waits 30 minutes or leaves the window closed. Turn off **Settings → Updates → Restart to update when Ratatoskr isn’t in focus** to keep updates waiting until you close the window.
+- **A `ratatoskr` symlink into the Mac app no longer breaks its updates.** Running the bundled command through a symlink, such as `~/.local/bin/ratatoskr`, updated only that command. The app stayed on its old version while every nightly check reported it as current. The bundled command now never updates itself separately, and the check compares the installed app's version. An affected app is repaired by this update.
+- Macs on v0.3.0 receive this update through the launchd helper with the window closed, or after 30 minutes out of focus with it open; that restart still leaves the window closed. Windows receives it through the running tray's supervised updater. Its update behavior is unchanged.
+
 ## v0.3.0 release notes
 
 - **Report an issue from the desktop app.** Choose **Report Issue** to send a report to FireFun Games. Reports include the app version and OS/architecture. You can preview and opt in to sharing a diagnostic summary. If sending fails, you can copy the report and open the public GitHub Issues page.

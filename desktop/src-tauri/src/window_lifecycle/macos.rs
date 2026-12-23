@@ -1,6 +1,7 @@
 //! A macOS window is interactive; background updates never construct a webview.
 use super::{background_argument, launch_mode_path, main_window, show};
 use anyhow::{Context, Result};
+use ratatoskr_core::tray::LaunchMode;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{Emitter, Manager};
@@ -124,25 +125,32 @@ fn exchange_bundles(staged: &Path, installed: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
-pub(crate) fn launching_hidden() -> bool {
+/// Hidden launches and unattended restarts must not take focus.
+pub(crate) fn launching_focused() -> bool {
     match launch_mode_path()
         .and_then(|p| ratatoskr_core::tray::peek_restart_mode(&p, background_argument()))
     {
-        Ok(hidden) => hidden,
+        Ok(mode) => mode == LaunchMode::Focused,
         Err(error) => {
             eprintln!("Ratatoskr restart mode: {error:#}");
-            true
+            false
         }
     }
 }
 pub(crate) fn has_window(app: &tauri::AppHandle) -> bool {
     app.get_webview_window("main").is_some()
 }
+/// Relaunch as the app is now: windowless, in use, or open behind another app.
 pub(crate) fn prepare_restart(app: &tauri::AppHandle) -> Result<()> {
-    ratatoskr_core::tray::save_restart_mode(&launch_mode_path()?, !has_window(app))
+    let mode = match app.get_webview_window("main") {
+        None => LaunchMode::Hidden,
+        Some(window) if window.is_focused()? => LaunchMode::Focused,
+        Some(_) => LaunchMode::Unfocused,
+    };
+    ratatoskr_core::tray::save_restart_mode(&launch_mode_path()?, mode)
 }
 pub(crate) fn prepare_quiet_restart(_app: &tauri::AppHandle) -> Result<()> {
-    ratatoskr_core::tray::save_restart_mode(&launch_mode_path()?, true)
+    ratatoskr_core::tray::save_restart_mode(&launch_mode_path()?, LaunchMode::Hidden)
 }
 pub(crate) fn cancel_restart(_app: &tauri::AppHandle) -> Result<()> {
     ratatoskr_core::tray::clear_restart_mode(&launch_mode_path()?)
@@ -169,9 +177,11 @@ pub(crate) fn single_instance_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry>
     })
 }
 
-fn restart_hidden(app: &tauri::AppHandle) -> Result<()> {
+/// Restart after an unattended update. The saved launch mode decides whether the window
+/// reopens; it overrides the `--background` argument.
+fn relaunch(app: &tauri::AppHandle) -> Result<()> {
     let exe = std::env::current_exe()?;
-    prepare_quiet_restart(app)?;
+    prepare_restart(app)?;
     tauri_plugin_single_instance::destroy(app);
     crate::instance::release();
     if let Err(error) = ratatoskr_core::updates::start_desktop_hidden(&exe) {
@@ -196,14 +206,7 @@ pub(crate) fn quiet_restart(app: &tauri::AppHandle) -> Result<()> {
     // Make the final restart decision on the main thread, after queued Reopens.
     let handle = app.clone();
     app.run_on_main_thread(move || {
-        let result = (|| -> Result<()> {
-            if has_window(&handle) {
-                prepare_restart(&handle)?;
-                restart(&handle);
-            }
-            restart_hidden(&handle)
-        })();
-        if let Err(error) = result {
+        if let Err(error) = relaunch(&handle) {
             INSTALLING.store(false, Ordering::Release);
             let mut message = format!("Desktop update restart: {error:#}");
             if let Err(error) = cancel_restart(&handle) {
@@ -222,9 +225,21 @@ pub(crate) fn quiet_restart(app: &tauri::AppHandle) -> Result<()> {
     Ok(())
 }
 
+/// Whether the user is in this app, or left a file picker or dialog open in it. Those are
+/// sheets, which take key status from the main window.
+fn in_use() -> bool {
+    let main_thread = objc2::MainThreadMarker::new().expect("Focus is read on the main thread");
+    let app = objc2_app_kit::NSApplication::sharedApplication(main_thread);
+    app.isActive()
+        || app
+            .windows()
+            .iter()
+            .any(|window| window.attachedSheet().is_some())
+}
+
 /// Called from a worker. Make the commit decision after native focus events,
 /// including Reopen, and confirm the OS's current focus before proceeding.
-fn while_idle<T: Send + 'static>(
+pub(crate) fn while_idle<T: Send + 'static>(
     app: &tauri::AppHandle,
     allow_headless: bool,
     action: impl FnOnce(&tauri::AppHandle) -> Result<T> + Send + 'static,
@@ -234,9 +249,7 @@ fn while_idle<T: Send + 'static>(
     app.run_on_main_thread(move || {
         let result = (|| {
             let eligible = match handle.get_webview_window("main") {
-                Some(window) => {
-                    crate::update_scheduler::window_idle(&handle) && !window.is_focused()?
-                }
+                Some(_) => crate::update_scheduler::window_idle(&handle) && !in_use(),
                 None => allow_headless,
             };
             if eligible {
@@ -255,7 +268,7 @@ fn while_idle<T: Send + 'static>(
 
 pub(crate) fn quiet_restart_if_idle(app: &tauri::AppHandle) -> Result<()> {
     while_idle(app, true, |handle| {
-        restart_hidden(handle).or_else(|error| {
+        relaunch(handle).or_else(|error| {
             if let Err(clear) = cancel_restart(handle) {
                 anyhow::bail!("{error:#}; clearing restart intent: {clear:#}");
             }
@@ -271,31 +284,37 @@ pub(crate) fn open(app: &tauri::AppHandle) -> Result<()> {
     show(&main_window(app)?)
 }
 
+/// Reopen after an unattended update, leaving focus with the app in use.
+fn open_unfocused(app: &tauri::AppHandle) -> Result<()> {
+    crate::update_scheduler::focus_changed(app, false);
+    app.set_activation_policy(tauri::ActivationPolicy::Regular)?;
+    main_window(app)?.show().context("Cannot show main window")
+}
+
 pub(crate) fn setup(app: &tauri::AppHandle) -> Result<()> {
     // A corrupt saved intent must be visible in diagnostics, never a hidden dialog.
-    let hidden = match ratatoskr_core::tray::consume_restart_mode(
+    let mode = match ratatoskr_core::tray::consume_restart_mode(
         &launch_mode_path()?,
         background_argument(),
     ) {
-        Ok(hidden) => hidden,
+        Ok(mode) => mode,
         Err(error) => {
             crate::commands::report_headless_error(&format!("Desktop restart intent: {error:#}"));
-            true
+            LaunchMode::Hidden
         }
     };
     #[cfg(feature = "e2e-webdriver")]
-    if hidden {
+    if mode == LaunchMode::Hidden {
         eprintln!(
             "Ratatoskr headless webviews: {}",
             app.webview_windows().len()
         );
     }
-    if hidden {
-        app.set_activation_policy(tauri::ActivationPolicy::Accessory)?;
-    } else {
-        open(app)?;
+    match mode {
+        LaunchMode::Hidden => Ok(app.set_activation_policy(tauri::ActivationPolicy::Accessory)?),
+        LaunchMode::Focused => open(app),
+        LaunchMode::Unfocused => open_unfocused(app),
     }
-    Ok(())
 }
 /// Retire old opt-in login entries; the launchd helper now owns background work.
 pub(crate) fn retire_login_entry(app: &tauri::AppHandle) -> Result<()> {
@@ -328,11 +347,16 @@ pub(crate) fn report(app: &tauri::AppHandle, error: anyhow::Error) {
         }
     }
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-    app.dialog()
+    let mut dialog = app
+        .dialog()
         .message(message)
         .title("Ratatoskr Skill Sync")
-        .kind(MessageDialogKind::Error)
-        .show(|_| {});
+        .kind(MessageDialogKind::Error);
+    if let Some(window) = app.get_webview_window("main") {
+        // Without a parent it is not a sheet, and `in_use` could not see it.
+        dialog = dialog.parent(&window);
+    }
+    dialog.show(|_| {});
 }
 
 #[cfg(test)]
