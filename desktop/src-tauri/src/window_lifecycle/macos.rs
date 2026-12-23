@@ -225,11 +225,16 @@ pub(crate) fn quiet_restart(app: &tauri::AppHandle) -> Result<()> {
     Ok(())
 }
 
-/// Whether the user is in this app. An open file picker or dialog takes key status from
-/// the main window while the app itself stays in use.
-fn app_active() -> bool {
+/// Whether the user is in this app, or left a file picker or dialog open in it. Those are
+/// sheets, which take key status from the main window.
+fn in_use() -> bool {
     let main_thread = objc2::MainThreadMarker::new().expect("Focus is read on the main thread");
-    objc2_app_kit::NSApplication::sharedApplication(main_thread).isActive()
+    let app = objc2_app_kit::NSApplication::sharedApplication(main_thread);
+    app.isActive()
+        || app
+            .windows()
+            .iter()
+            .any(|window| window.attachedSheet().is_some())
 }
 
 /// Called from a worker. Make the commit decision after native focus events,
@@ -244,7 +249,7 @@ fn while_idle<T: Send + 'static>(
     app.run_on_main_thread(move || {
         let result = (|| {
             let eligible = match handle.get_webview_window("main") {
-                Some(_) => crate::update_scheduler::window_idle(&handle) && !app_active(),
+                Some(_) => crate::update_scheduler::window_idle(&handle) && !in_use(),
                 None => allow_headless,
             };
             if eligible {

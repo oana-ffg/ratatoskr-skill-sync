@@ -5,7 +5,7 @@ pub use desktop::{
     DesktopInstance, DesktopRequestOutcome, DesktopUpdateRequest, DesktopUpdateResponse,
     QueuedDesktopUpdate, UpdateGuard, answer_desktop_request, claim_desktop_instance,
     desktop_request_status, finish_desktop_request, idle_guard, pending_desktop_request,
-    queue_desktop_update, request_desktop_update, running_desktop, start_desktop_hidden,
+    queue_desktop_update, request_desktop_update, running_desktop, same_app, start_desktop_hidden,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -45,6 +45,21 @@ impl Default for UpdateSettings {
 }
 
 impl UpdateSettings {
+    /// Whether update checks made under `other` still count. How the app restarts to
+    /// install an update does not change what was checked, or when.
+    fn same_checks(&self, other: &Self) -> bool {
+        let Self {
+            endpoint,
+            public_key,
+            automatic,
+            time,
+            restart_open_app: _,
+        } = self;
+        *endpoint == other.endpoint
+            && *public_key == other.public_key
+            && *automatic == other.automatic
+            && *time == other.time
+    }
     pub fn endpoint(&self) -> &str {
         self.endpoint.as_deref().unwrap_or(OFFICIAL_ENDPOINT)
     }
@@ -140,6 +155,12 @@ pub struct DesktopUpdateState {
 }
 
 impl DesktopUpdateState {
+    fn checked_with(&self, settings: &UpdateSettings) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|checked| checked.same_checks(settings))
+    }
+
     pub fn load(path: &std::path::Path) -> Result<Self> {
         crate::config::no_symlinks(path)?;
         if path.try_exists()? {
@@ -158,7 +179,7 @@ impl DesktopUpdateState {
         if !settings.automatic {
             return Ok(false);
         }
-        let same_settings = self.settings.as_ref() == Some(settings);
+        let same_settings = self.checked_with(settings);
         let last_slot = self
             .last_check
             .filter(|_| same_settings)
@@ -175,7 +196,7 @@ impl DesktopUpdateState {
         settings: &UpdateSettings,
         now: chrono::DateTime<chrono::FixedOffset>,
     ) -> Result<()> {
-        if self.settings.as_ref() != Some(settings) {
+        if !self.checked_with(settings) {
             self.last_success = None;
             self.monitoring_since = Some(now);
         }
@@ -193,7 +214,7 @@ impl DesktopUpdateState {
         now: chrono::DateTime<chrono::FixedOffset>,
         launch: bool,
     ) -> Result<bool> {
-        if !settings.automatic || self.settings.as_ref() != Some(settings) {
+        if !settings.automatic || !self.checked_with(settings) {
             return Ok(false);
         }
         Ok(launch
@@ -214,7 +235,7 @@ impl DesktopUpdateState {
         now: chrono::DateTime<chrono::FixedOffset>,
         new_session: bool,
     ) -> Result<()> {
-        let changed = self.settings.as_ref() != Some(settings);
+        let changed = !self.checked_with(settings);
         if changed {
             self.last_check = None;
             self.last_success = None;
@@ -237,7 +258,7 @@ impl DesktopUpdateState {
         settings: &UpdateSettings,
         now: chrono::DateTime<chrono::FixedOffset>,
     ) -> Result<bool> {
-        if !settings.automatic || self.settings.as_ref() != Some(settings) {
+        if !settings.automatic || !self.checked_with(settings) {
             return Ok(false);
         }
         let Some(since) = self.last_success.max(self.monitoring_since) else {
@@ -538,9 +559,7 @@ fn bundled_helper_path(path: &std::path::Path) -> bool {
 /// bundled helper: self-replacement follows the link, and would leave the bundle with a
 /// newer helper than its app.
 fn helper_executable() -> Result<std::path::PathBuf> {
-    std::env::current_exe()?
-        .canonicalize()
-        .context("Resolve the running helper")
+    dunce::canonicalize(std::env::current_exe()?).context("Resolve the running helper")
 }
 
 pub fn standalone_helper() -> Result<bool> {

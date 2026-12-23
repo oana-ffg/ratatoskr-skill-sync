@@ -223,6 +223,15 @@ pub(crate) fn restart_idle_update(app: &tauri::AppHandle) -> anyhow::Result<()> 
         Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
         Err(error) => anyhow::bail!("{error}"),
     };
+    // The preference may have changed since the update was installed.
+    if crate::window_lifecycle::has_window(app)
+        && !update_context()
+            .map_err(anyhow::Error::msg)?
+            .settings()
+            .restart_open_app
+    {
+        return Ok(());
+    }
     crate::window_lifecycle::quiet_restart_if_idle(app)
 }
 
@@ -569,7 +578,7 @@ pub(crate) fn fail_headless_request(message: &str) -> anyhow::Result<()> {
     let data = core::updates::desktop_data_dir()?;
     let exe = std::env::current_exe()?;
     let (request, response) = core::updates::desktop_request_status(&data)?;
-    if let Some(request) = request.filter(|q| q.app == exe)
+    if let Some(request) = request.filter(|q| core::updates::same_app(&q.app, &exe))
         && response.is_none_or(|r| {
             matches!(
                 r.outcome,

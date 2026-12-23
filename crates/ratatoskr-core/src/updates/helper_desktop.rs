@@ -71,7 +71,7 @@ impl State {
     fn pending(&self, settings: &crate::Settings) -> Option<&str> {
         self.helper_checks
             .as_ref()
-            .filter(|checks| checks.settings == settings.updates)?
+            .filter(|checks| checks.settings.same_checks(&settings.updates))?
             .pending
             .as_deref()
     }
@@ -123,14 +123,13 @@ pub(crate) fn helper_desktop_tick(settings: &crate::Settings) -> Result<()> {
         return clear_monitoring(settings);
     }
     let data = desktop_data_dir()?;
-    let version = installed_app_version(&exe)?;
     tick(
         settings,
         &data,
         &exe,
-        &version,
+        || installed_app_version(&exe),
         chrono::Local::now().fixed_offset(),
-        || check(&settings.updates, &version),
+        |version| check(&settings.updates, version),
         || running_desktop(&data),
         start_desktop_hidden,
     )
@@ -167,9 +166,9 @@ fn tick(
     settings: &crate::Settings,
     data: &Path,
     exe: &Path,
-    version: &str,
+    version: impl FnOnce() -> Result<String>,
     now: Time,
-    check: impl FnOnce() -> Result<Option<Release>>,
+    check: impl FnOnce(&str) -> Result<Option<Release>>,
     running: impl FnOnce() -> Result<Option<PathBuf>>,
     spawn: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
@@ -180,6 +179,7 @@ fn tick(
     let mut failure = None;
     let mut verified_current = false;
     let result = (|| -> Result<Option<String>> {
+        let version = version()?;
         let stored = read_ledger(&path)?;
         let mut state: State = stored
             .as_deref()
@@ -189,7 +189,7 @@ fn tick(
         if state
             .helper_checks
             .as_ref()
-            .is_none_or(|s| s.settings != settings.updates)
+            .is_none_or(|checks| !checks.settings.same_checks(&settings.updates))
         {
             state.helper_checks = Some(Checks::new(&settings.updates, now));
         }
@@ -200,7 +200,7 @@ fn tick(
             checks.attempt = Some(now);
             // Persist before networking so failed/crashed attempts cannot run each minute.
             crate::config::atomic_write(&path, &serde_json::to_vec(&state)?)?;
-            let checked = check();
+            let checked = check(&version);
             let checks = state.helper_checks.as_mut().expect("initialized checks");
             match checked {
                 Ok(release) => {

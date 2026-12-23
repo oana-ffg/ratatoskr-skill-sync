@@ -79,7 +79,8 @@ const RESPONSE_FILE: &str = "desktop-update-response.json";
 const INSTANCE_LOCK: &str = "desktop-instance.lock";
 const INSTANCE_FILE: &str = "desktop-instance.json";
 
-fn same_app(a: &std::path::Path, b: &std::path::Path) -> bool {
+/// Whether two paths name the same app, also through a symlinked folder.
+pub fn same_app(a: &std::path::Path, b: &std::path::Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
