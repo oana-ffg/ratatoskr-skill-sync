@@ -239,7 +239,7 @@ fn in_use() -> bool {
 
 /// Called from a worker. Make the commit decision after native focus events,
 /// including Reopen, and confirm the OS's current focus before proceeding.
-fn while_idle<T: Send + 'static>(
+pub(crate) fn while_idle<T: Send + 'static>(
     app: &tauri::AppHandle,
     allow_headless: bool,
     action: impl FnOnce(&tauri::AppHandle) -> Result<T> + Send + 'static,
@@ -347,11 +347,16 @@ pub(crate) fn report(app: &tauri::AppHandle, error: anyhow::Error) {
         }
     }
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-    app.dialog()
+    let mut dialog = app
+        .dialog()
         .message(message)
         .title("Ratatoskr Skill Sync")
-        .kind(MessageDialogKind::Error)
-        .show(|_| {});
+        .kind(MessageDialogKind::Error);
+    if let Some(window) = app.get_webview_window("main") {
+        // Without a parent it is not a sheet, and `in_use` could not see it.
+        dialog = dialog.parent(&window);
+    }
+    dialog.show(|_| {});
 }
 
 #[cfg(test)]

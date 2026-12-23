@@ -184,7 +184,13 @@ pub(crate) async fn idle_update(app: tauri::AppHandle) -> Reply<()> {
         else {
             return Ok(());
         };
-        if !crate::update_scheduler::begin_idle_attempt(&app) {
+        // An open file picker makes the window look idle. Do not spend the attempt and its
+        // download on an update that could not be installed then.
+        let started = crate::window_lifecycle::while_idle(&app, false, |app| {
+            Ok(crate::update_scheduler::begin_idle_attempt(app))
+        })
+        .map_err(|error| format!("{error:#}"))?;
+        if started != Some(true) {
             return Ok(());
         }
         // The helper owns unattended check alerts. Surface a transient check
