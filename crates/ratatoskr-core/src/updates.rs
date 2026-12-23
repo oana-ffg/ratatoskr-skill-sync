@@ -27,6 +27,9 @@ pub struct UpdateSettings {
     pub public_key: Option<String>,
     pub automatic: bool,
     pub time: String,
+    /// macOS: restart an open, unfocused app to install a pending automatic update.
+    /// When off, that update waits until the window is closed.
+    pub restart_open_app: bool,
 }
 
 impl Default for UpdateSettings {
@@ -36,6 +39,7 @@ impl Default for UpdateSettings {
             public_key: None,
             automatic: true,
             time: "00:00".into(),
+            restart_open_app: true,
         }
     }
 }
@@ -530,8 +534,17 @@ fn bundled_helper_path(path: &std::path::Path) -> bool {
     })
 }
 
+/// This process's real executable. A symlink on PATH into the app bundle must count as the
+/// bundled helper: self-replacement follows the link, and would leave the bundle with a
+/// newer helper than its app.
+fn helper_executable() -> Result<std::path::PathBuf> {
+    std::env::current_exe()?
+        .canonicalize()
+        .context("Resolve the running helper")
+}
+
 pub fn standalone_helper() -> Result<bool> {
-    let path = std::env::current_exe()?;
+    let path = helper_executable()?;
     Ok(path.file_stem().is_some_and(|x| x == "ratatoskr")
         && !bundled_helper_path(&path)
         && !path.with_file_name("ratatoskr-desktop.exe").try_exists()?)

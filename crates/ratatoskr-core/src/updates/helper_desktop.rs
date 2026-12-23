@@ -114,7 +114,7 @@ pub fn clear_pending_desktop_update(settings: &crate::Settings, expected: &str) 
 
 #[cfg(target_os = "macos")]
 pub(crate) fn helper_desktop_tick(settings: &crate::Settings) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = helper_executable()?;
     // In-process desktop/library calls do not own helper checks.
     if exe.file_stem().is_none_or(|name| name != "ratatoskr") {
         return Ok(());
@@ -123,16 +123,34 @@ pub(crate) fn helper_desktop_tick(settings: &crate::Settings) -> Result<()> {
         return clear_monitoring(settings);
     }
     let data = desktop_data_dir()?;
+    let version = installed_app_version(&exe)?;
     tick(
         settings,
         &data,
         &exe,
-        env!("CARGO_PKG_VERSION"),
+        &version,
         chrono::Local::now().fixed_offset(),
-        || check(&settings.updates, env!("CARGO_PKG_VERSION")),
+        || check(&settings.updates, &version),
         || running_desktop(&data),
         start_desktop_hidden,
     )
+}
+
+/// The version of the app bundle around this helper. The helper's own version cannot stand
+/// in for it: a helper replaced on its own would report an outdated app as current.
+fn installed_app_version(helper: &Path) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Info {
+        #[serde(rename = "CFBundleShortVersionString")]
+        version: String,
+    }
+    let path = helper
+        .parent()
+        .and_then(Path::parent)
+        .context("Bundled helper has no app bundle")?
+        .join("Info.plist");
+    let info: Info = plist::from_file(&path).with_context(|| format!("Read {}", path.display()))?;
+    Ok(info.version)
 }
 
 fn clear_monitoring(settings: &crate::Settings) -> Result<()> {

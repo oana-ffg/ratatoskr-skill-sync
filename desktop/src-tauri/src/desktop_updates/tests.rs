@@ -186,6 +186,7 @@ fn configured(temp: &tempfile::TempDir) -> (PathBuf, Settings) {
             public_key: Some(core::updates::OFFICIAL_PUBLIC_KEY.into()),
             automatic: false,
             time: "23:30".into(),
+            ..Default::default()
         },
         ..Default::default()
     };

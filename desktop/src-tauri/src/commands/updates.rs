@@ -167,6 +167,9 @@ pub(crate) async fn idle_update(app: tauri::AppHandle) -> Reply<()> {
             return Ok(());
         }
         let context = update_context()?;
+        if !context.settings().restart_open_app {
+            return Ok(());
+        }
         let Some(pending) = context.pending_desktop_update() else {
             return Ok(());
         };

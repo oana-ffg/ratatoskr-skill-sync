@@ -34,6 +34,45 @@ fn error(settings: &crate::Settings) -> Option<String> {
     crate::job_status(settings).unwrap().desktop_update_error
 }
 #[test]
+fn a_newer_helper_does_not_hide_that_its_app_is_outdated() {
+    let temp = tempfile::tempdir().unwrap();
+    let contents = temp.path().join("Ratatoskr.app/Contents");
+    std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+    let helper = contents.join("MacOS/ratatoskr");
+    assert!(installed_app_version(&helper).is_err());
+    std::fs::write(
+        contents.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+        <key>CFBundleShortVersionString</key><string>0.0.1</string></dict></plist>"#,
+    )
+    .unwrap();
+    let version = installed_app_version(&helper).unwrap();
+    assert_eq!(version, "0.0.1");
+
+    // The release this helper already runs is still an update for the app around it.
+    let settings = alert_settings(&temp);
+    let mut launched = false;
+    tick(
+        &settings,
+        &dunce::canonicalize(temp.path()).unwrap().join("app-data"),
+        &exe(),
+        &version,
+        clock("2026-12-23T00:00:32+01:00"),
+        || {
+            let mut release = release()?.unwrap();
+            release.version = env!("CARGO_PKG_VERSION").into();
+            Ok(Some(release))
+        },
+        || Ok(None),
+        |_| {
+            launched = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(launched, "the app must be asked to install the update");
+}
+#[test]
 fn pending_hint_requires_matching_automatic_settings_and_newer_semver() {
     let temp = tempfile::tempdir().unwrap();
     let mut settings = alert_settings(&temp);

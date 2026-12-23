@@ -30,9 +30,9 @@ fn main() {
         Err(error) => eprintln!("Ratatoskr: desktop instance: {error:#}"),
     }
     let builder = tauri::Builder::default();
-    // A hidden launch (login, CLI request, unattended restart) must not take focus.
+    // An unattended launch (CLI request, restart after an update) must not take focus.
     #[cfg(target_os = "macos")]
-    let builder = builder.activate_ignoring_other_apps(!window_lifecycle::launching_hidden());
+    let builder = builder.activate_ignoring_other_apps(window_lifecycle::launching_focused());
     #[cfg(windows)]
     let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {

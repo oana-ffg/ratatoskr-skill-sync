@@ -1,6 +1,7 @@
 //! Windows keeps the tray alive, creating an interactive window only on demand.
 use super::{background_argument, launch_mode_path, main_window, show};
 use anyhow::{Context, Result};
+use ratatoskr_core::tray::LaunchMode;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 use tauri::Manager;
@@ -113,14 +114,21 @@ fn refresh_login_with(
 /// Restart after a user's explicit choice, keeping the window's current visibility.
 pub(crate) fn prepare_restart(app: &tauri::AppHandle) -> Result<()> {
     let hidden = app.get_webview_window("main").is_none();
-    save_restart(app, hidden)
+    save_restart(
+        app,
+        if hidden {
+            LaunchMode::Hidden
+        } else {
+            LaunchMode::Focused
+        },
+    )
 }
 /// Unattended installs restart hidden, so they never open or focus a window.
 pub(crate) fn prepare_quiet_restart(app: &tauri::AppHandle) -> Result<()> {
-    save_restart(app, true)
+    save_restart(app, LaunchMode::Hidden)
 }
-fn save_restart(app: &tauri::AppHandle, hidden: bool) -> Result<()> {
-    let result = ratatoskr_core::tray::save_restart_mode(&launch_mode_path()?, hidden);
+fn save_restart(app: &tauri::AppHandle, mode: LaunchMode) -> Result<()> {
+    let result = ratatoskr_core::tray::save_restart_mode(&launch_mode_path()?, mode);
     crate::tray::restart_outcome(app, &result)?;
     result
 }
@@ -203,7 +211,7 @@ pub(crate) fn setup(app: &tauri::AppHandle) -> Result<()> {
         &launch_mode_path()?,
         background_argument(),
     ) {
-        Ok(hidden) => hidden,
+        Ok(mode) => mode == LaunchMode::Hidden,
         Err(error) => {
             // Keep background work alive and surface the corrupt one-shot intent.
             eprintln!("Ratatoskr restart mode: {error:#}");
@@ -350,11 +358,13 @@ mod tests {
             assert_eq!(config["app"]["windows"][0]["visible"], false);
             assert_eq!(config["app"]["windows"][0]["create"], false);
         }
-        assert!(!ratatoskr_core::tray::consume_restart_mode(&path, false).unwrap());
-        assert!(ratatoskr_core::tray::consume_restart_mode(&path, true).unwrap());
-        ratatoskr_core::tray::save_restart_mode(&path, false).unwrap();
-        assert!(!ratatoskr_core::tray::consume_restart_mode(&path, true).unwrap());
-        assert!(ratatoskr_core::tray::consume_restart_mode(&path, true).unwrap());
+        let consume =
+            |argument| ratatoskr_core::tray::consume_restart_mode(&path, argument).unwrap();
+        assert_eq!(consume(false), LaunchMode::Focused);
+        assert_eq!(consume(true), LaunchMode::Hidden);
+        ratatoskr_core::tray::save_restart_mode(&path, LaunchMode::Focused).unwrap();
+        assert_eq!(consume(true), LaunchMode::Focused);
+        assert_eq!(consume(true), LaunchMode::Hidden);
     }
     #[test]
     fn login_argument_refresh_preserves_opt_out_and_reports_errors() {

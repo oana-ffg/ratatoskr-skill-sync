@@ -152,34 +152,24 @@ pub(crate) fn setup(app: &tauri::App) {
 }
 
 #[cfg(target_os = "macos")]
-const IDLE_BEFORE_UPDATE: Duration = Duration::from_secs(30 * 60);
-#[cfg(target_os = "macos")]
 const IDLE_UPDATE_RETRY: Duration = Duration::from_secs(60 * 60);
 
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct IdleUpdate {
-    // None means focused or focus has yet to be observed.
-    unfocused_since: Option<Instant>,
+    // False while focused, and until focus has been observed.
+    unfocused: bool,
     last_attempt: Option<Instant>,
 }
 
 #[cfg(target_os = "macos")]
 impl IdleUpdate {
-    fn focus_changed(&mut self, focused: bool, now: Instant) {
-        if focused {
-            self.unfocused_since = None;
-        } else {
-            self.unfocused_since.get_or_insert(now);
-        }
+    fn focus_changed(&mut self, focused: bool) {
+        self.unfocused = !focused;
     }
 
-    fn eligible(&self, now: Instant, has_window: bool, busy: bool) -> bool {
-        has_window
-            && !busy
-            && self
-                .unfocused_since
-                .is_some_and(|since| now.duration_since(since) >= IDLE_BEFORE_UPDATE)
+    fn eligible(&self, has_window: bool, busy: bool) -> bool {
+        has_window && !busy && self.unfocused
     }
 
     fn due(&self, now: Instant) -> bool {
@@ -188,7 +178,7 @@ impl IdleUpdate {
     }
 
     fn begin_attempt(&mut self, now: Instant, has_window: bool, busy: bool) -> bool {
-        if !self.eligible(now, has_window, busy) || !self.due(now) {
+        if !self.eligible(has_window, busy) || !self.due(now) {
             return false;
         }
         self.last_attempt = Some(now);
@@ -202,7 +192,7 @@ pub(crate) fn focus_changed(app: &tauri::AppHandle, focused: bool) {
         .idle
         .lock()
         .expect("desktop idle state")
-        .focus_changed(focused, Instant::now());
+        .focus_changed(focused);
 }
 
 #[cfg(target_os = "macos")]
@@ -212,7 +202,7 @@ pub(crate) fn window_idle(app: &tauri::AppHandle) -> bool {
         .idle
         .lock()
         .expect("desktop idle state")
-        .eligible(Instant::now(), has_window, busy(app))
+        .eligible(has_window, busy(app))
 }
 
 #[cfg(target_os = "macos")]
@@ -391,42 +381,30 @@ fn poll_requests(handle: tauri::AppHandle) {
 mod tests {
     use super::*;
     #[test]
-    fn idle_update_needs_a_clean_open_window_and_continuous_unfocus() {
-        let start = Instant::now();
-        let threshold = start + IDLE_BEFORE_UPDATE;
+    fn idle_update_needs_a_clean_open_window_out_of_focus() {
         let mut idle = IdleUpdate::default();
-        assert!(!idle.eligible(threshold, true, false));
-        idle.focus_changed(false, start);
-        idle.focus_changed(false, start + Duration::from_secs(1));
-        assert!(!idle.eligible(threshold - Duration::from_secs(1), true, false));
-        assert!(!idle.eligible(threshold, false, false));
-        assert!(!idle.eligible(threshold, true, true));
-        assert!(idle.eligible(threshold, true, false));
-        idle.focus_changed(true, threshold);
-        assert!(!idle.eligible(threshold, true, false));
-        idle.focus_changed(false, threshold);
-        assert!(!idle.eligible(threshold, true, false));
-        assert!(idle.eligible(threshold + IDLE_BEFORE_UPDATE, true, false));
+        assert!(!idle.eligible(true, false), "focus not observed yet");
+        idle.focus_changed(false);
+        assert!(!idle.eligible(false, false));
+        assert!(!idle.eligible(true, true));
+        assert!(idle.eligible(true, false));
+        idle.focus_changed(true);
+        assert!(!idle.eligible(true, false));
     }
 
     #[test]
     fn idle_network_attempts_are_at_least_an_hour_apart() {
         let mut idle = IdleUpdate::default();
         let start = Instant::now();
-        idle.focus_changed(false, start);
-        let first = start + IDLE_BEFORE_UPDATE;
-        assert!(!idle.begin_attempt(first, true, true));
-        assert!(idle.begin_attempt(first, true, false));
-        assert!(!idle.begin_attempt(
-            first + IDLE_UPDATE_RETRY - Duration::from_secs(1),
-            true,
-            false
-        ));
-        let next = first + IDLE_UPDATE_RETRY;
-        idle.focus_changed(true, next);
+        idle.focus_changed(false);
+        assert!(!idle.begin_attempt(start, true, true));
+        assert!(idle.begin_attempt(start, true, false));
+        let next = start + IDLE_UPDATE_RETRY;
+        assert!(!idle.begin_attempt(next - Duration::from_secs(1), true, false));
+        idle.focus_changed(true);
         assert!(!idle.begin_attempt(next, true, false));
-        idle.focus_changed(false, next);
-        assert!(idle.begin_attempt(next + IDLE_BEFORE_UPDATE, true, false));
+        idle.focus_changed(false);
+        assert!(idle.begin_attempt(next, true, false));
     }
 
     #[test]
