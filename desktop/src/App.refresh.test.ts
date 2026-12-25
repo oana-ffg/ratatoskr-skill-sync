@@ -328,22 +328,6 @@ test.each([
   },
 );
 
-test("native close prompts before losing unsaved changes", async () => {
-  await start();
-  await fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
-  await fireEvent.click(
-    await screen.findByLabelText("Check for updates automatically"),
-  );
-  await screen.findByRole("button", { name: "Save" });
-  const preventDefault = vi.fn();
-  native.close.forEach((callback) => callback({ preventDefault }));
-  flushSync();
-  expect(preventDefault).toHaveBeenCalledOnce();
-  expect(
-    screen.getByRole("dialog", { name: "You have unsaved changes" }),
-  ).toBeVisible();
-});
-
 test("dirty close keeps editing, then explicit discard destroys the window", async () => {
   await start();
   await fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
@@ -353,6 +337,10 @@ test("dirty close keeps editing, then explicit discard destroys the window", asy
   const preventDefault = vi.fn();
   native.close.forEach((callback) => callback({ preventDefault }));
   flushSync();
+  expect(preventDefault).toHaveBeenCalledOnce();
+  expect(
+    screen.getByRole("dialog", { name: "You have unsaved changes" }),
+  ).toBeVisible();
   await fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
   expect(native.destroy).not.toHaveBeenCalled();
   expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
