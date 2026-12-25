@@ -547,15 +547,17 @@ fn a_broken_alert_route_neither_rewrites_the_problem_nor_loses_its_alerts() {
     };
     // Every later sync skips the daily check and only retries the alert.
     let retries_change_nothing = |now| {
-        let (error, written) = (shown(), std::fs::metadata(&ledger).unwrap().modified());
+        let error = shown();
+        // An old timestamp exposes even a rewrite within one filesystem clock tick.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let file = std::fs::File::options().write(true).open(&ledger).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
         for _ in 0..3 {
             assert!(helper_update_with(&unreachable, now, || unreachable!()).is_err());
         }
         assert_eq!(shown(), error);
-        assert_eq!(
-            std::fs::metadata(&ledger).unwrap().modified().unwrap(),
-            written.unwrap()
-        );
+        assert_eq!(std::fs::metadata(&ledger).unwrap().modified().unwrap(), old);
     };
 
     let now = clock("2026-10-20T00:01:00+02:00");
