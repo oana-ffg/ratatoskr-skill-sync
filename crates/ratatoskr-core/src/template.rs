@@ -108,77 +108,6 @@ fn marker_line(source: &str, marker: std::ops::Range<usize>) -> std::ops::Range<
     }
 }
 
-#[cfg(test)]
-mod render_tests {
-    use super::*;
-
-    fn context() -> toml::Table {
-        toml::from_str("harness='codex'").unwrap()
-    }
-
-    #[test]
-    fn standalone_markers_leave_no_blank_lines_when_included() {
-        for newline in ["\n", "\r\n"] {
-            let source = "Before\n  <!-- only harness=codex --> \nBody\n\nMore body\n<!-- /only -->\nAfter\n".replace('\n', newline);
-            let expected = "Before\nBody\n\nMore body\nAfter\n".replace('\n', newline);
-            assert_eq!(render(&source, &context(), true).unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn excluded_sections_leave_no_marker_or_duplicate_separator_lines() {
-        for newline in ["\n", "\r\n"] {
-            for (source, expected) in [
-                (
-                    "Before\n<!-- only harness=claude -->\nBody\n<!-- /only -->\nAfter\n",
-                    "Before\nAfter\n",
-                ),
-                (
-                    "Before\n\n<!-- only harness=claude -->\nBody\n<!-- /only -->\n\nAfter\n",
-                    "Before\n\nAfter\n",
-                ),
-                (
-                    "<!-- only harness=claude -->\nBody\n<!-- /only -->\n\nAfter",
-                    "After",
-                ),
-                (
-                    "Before\n<!-- only harness=claude -->\nBody\n<!-- /only -->",
-                    "Before\n",
-                ),
-                ("<!-- only harness=claude -->\nBody\n<!-- /only -->", ""),
-                (
-                    "Before\n\n<!-- only harness=claude -->\nA\n<!-- /only -->\n\n<!-- only harness=claude -->\nB\n<!-- /only -->\n\nAfter",
-                    "Before\n\nAfter",
-                ),
-            ] {
-                assert_eq!(
-                    render(&source.replace('\n', newline), &context(), true).unwrap(),
-                    expected.replace('\n', newline)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn inline_markers_and_unrelated_whitespace_stay_intact() {
-        let source = "Before <!-- only harness=codex -->inline<!-- /only --> after\n\n\nEnd\n";
-        assert_eq!(
-            render(source, &context(), true).unwrap(),
-            "Before inline after\n\n\nEnd\n"
-        );
-        assert_eq!(
-            render(
-                "A <!-- only harness=claude -->hidden<!-- /only --> B",
-                &context(),
-                true
-            )
-            .unwrap(),
-            "A  B"
-        );
-        assert_eq!(render(source, &context(), false).unwrap(), source);
-    }
-}
-
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
@@ -526,4 +455,75 @@ pub(crate) fn skill_frontmatter<'a>(
     }
     ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok((yaml, body))
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    fn context() -> toml::Table {
+        toml::from_str("harness='codex'").unwrap()
+    }
+
+    #[test]
+    fn standalone_markers_leave_no_blank_lines_when_included() {
+        for newline in ["\n", "\r\n"] {
+            let source = "Before\n  <!-- only harness=codex --> \nBody\n\nMore body\n<!-- /only -->\nAfter\n".replace('\n', newline);
+            let expected = "Before\nBody\n\nMore body\nAfter\n".replace('\n', newline);
+            assert_eq!(render(&source, &context(), true).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn excluded_sections_leave_no_marker_or_duplicate_separator_lines() {
+        for newline in ["\n", "\r\n"] {
+            for (source, expected) in [
+                (
+                    "Before\n<!-- only harness=claude -->\nBody\n<!-- /only -->\nAfter\n",
+                    "Before\nAfter\n",
+                ),
+                (
+                    "Before\n\n<!-- only harness=claude -->\nBody\n<!-- /only -->\n\nAfter\n",
+                    "Before\n\nAfter\n",
+                ),
+                (
+                    "<!-- only harness=claude -->\nBody\n<!-- /only -->\n\nAfter",
+                    "After",
+                ),
+                (
+                    "Before\n<!-- only harness=claude -->\nBody\n<!-- /only -->",
+                    "Before\n",
+                ),
+                ("<!-- only harness=claude -->\nBody\n<!-- /only -->", ""),
+                (
+                    "Before\n\n<!-- only harness=claude -->\nA\n<!-- /only -->\n\n<!-- only harness=claude -->\nB\n<!-- /only -->\n\nAfter",
+                    "Before\n\nAfter",
+                ),
+            ] {
+                assert_eq!(
+                    render(&source.replace('\n', newline), &context(), true).unwrap(),
+                    expected.replace('\n', newline)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_markers_and_unrelated_whitespace_stay_intact() {
+        let source = "Before <!-- only harness=codex -->inline<!-- /only --> after\n\n\nEnd\n";
+        assert_eq!(
+            render(source, &context(), true).unwrap(),
+            "Before inline after\n\n\nEnd\n"
+        );
+        assert_eq!(
+            render(
+                "A <!-- only harness=claude -->hidden<!-- /only --> B",
+                &context(),
+                true
+            )
+            .unwrap(),
+            "A  B"
+        );
+        assert_eq!(render(source, &context(), false).unwrap(), source);
+    }
 }
