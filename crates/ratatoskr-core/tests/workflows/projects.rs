@@ -152,6 +152,34 @@ fn owned_project_roots(settings: &Settings) -> usize {
 }
 
 #[test]
+fn refused_project_registration_leaves_the_project_and_settings_untouched() {
+    let f = Fixture::new();
+    let project = f.root.join("project");
+    let nested = project.join("packages/app");
+    for root in [&project, &nested] {
+        fs::create_dir_all(root.join("agent-skills/skills")).unwrap();
+    }
+    git(&project, &["init", "-b", "main"]);
+    let config = f.root.join("config.toml");
+    save(&config, &f.settings).unwrap();
+    let saved = fs::read(&config).unwrap();
+    let refuse = |root: &Path, source: &str, reason: &str| {
+        let error = format!("{:#}", add_project(&config, root, source).err().unwrap());
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(fs::read(&config).unwrap(), saved);
+    };
+    refuse(&nested, "agent-skills", "Register the Git repository root");
+    assert!(!nested.join(".ratatoskr.toml").exists());
+    refuse(&project, "missing", "source directory does not exist");
+    let marker = project.join(".ratatoskr.toml");
+    assert!(!marker.exists());
+    // Another machine may already have registered this project with a different folder.
+    fs::write(&marker, "source='other'\n").unwrap();
+    refuse(&project, "agent-skills", "points to another source");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "source='other'\n");
+}
+
+#[test]
 fn project_removal_refuses_unregistered_roots_and_accepts_deleted_registered_roots() {
     let f = Fixture::new();
     let project = f.root.join("project");

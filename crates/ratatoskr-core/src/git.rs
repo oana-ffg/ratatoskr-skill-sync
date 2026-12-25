@@ -467,11 +467,7 @@ pub fn add_project(config_path: &Path, root: &Path, source: &str) -> Result<Proj
     relative(source)?;
     let mut settings = load(config_path)?;
     let root = root.canonicalize()?;
-    let top = String::from_utf8(git(&root, &["rev-parse", "--show-toplevel"])?)?;
-    ensure!(
-        Path::new(top.trim()).canonicalize()? == root,
-        "Register the Git repository root"
-    );
+    ensure_checkout_root(&root, "Register the Git repository root")?;
     let marker_path = root.join(".ratatoskr.toml");
     ensure!(
         root.join(source).is_dir(),
@@ -488,7 +484,6 @@ pub fn add_project(config_path: &Path, root: &Path, source: &str) -> Result<Proj
             "Existing project marker points to another source"
         );
     } else {
-        git(&root, &["rev-parse", "--show-toplevel"])?;
         atomic_write(&marker_path, toml::to_string_pretty(&marker)?.as_bytes())?;
     }
     let status = project_status(&root);

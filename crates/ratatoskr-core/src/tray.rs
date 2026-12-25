@@ -444,8 +444,6 @@ mod tests {
     }
 }
 
-/// Carry visibility across the installer's own relaunch, which can retain stale
-/// command-line arguments from an earlier login launch.
 /// How a relaunched desktop app presents itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -480,6 +478,8 @@ fn parse_restart_mode(bytes: &[u8]) -> Result<LaunchMode> {
     })
 }
 
+/// Carry visibility across the installer's own relaunch, which can retain stale
+/// command-line arguments from an earlier login launch.
 pub fn save_restart_mode(path: &std::path::Path, mode: LaunchMode) -> Result<()> {
     atomic_write(path, &serde_json::to_vec(&mode)?)
 }

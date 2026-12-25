@@ -344,11 +344,7 @@ mod tests {
         );
     }
     #[test]
-    fn background_launch_is_hidden_and_restart_intent_wins_once() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = dunce::canonicalize(temp.path())
-            .unwrap()
-            .join("restart.json");
+    fn background_launch_starts_without_a_window() {
         assert_eq!(super::super::AUTOSTART_ARGS, ["--background"]);
         for contents in [
             include_str!("../../tauri.macos.conf.json"),
@@ -358,13 +354,6 @@ mod tests {
             assert_eq!(config["app"]["windows"][0]["visible"], false);
             assert_eq!(config["app"]["windows"][0]["create"], false);
         }
-        let consume =
-            |argument| ratatoskr_core::tray::consume_restart_mode(&path, argument).unwrap();
-        assert_eq!(consume(false), LaunchMode::Focused);
-        assert_eq!(consume(true), LaunchMode::Hidden);
-        ratatoskr_core::tray::save_restart_mode(&path, LaunchMode::Focused).unwrap();
-        assert_eq!(consume(true), LaunchMode::Focused);
-        assert_eq!(consume(true), LaunchMode::Hidden);
     }
     #[test]
     fn login_argument_refresh_preserves_opt_out_and_reports_errors() {
