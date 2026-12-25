@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -17,6 +18,10 @@ struct State {
     sent_at: u64,
     #[serde(default)]
     delivered_error: Option<String>,
+    /// Why the pending alert could not be sent. Kept apart from `error`, which later
+    /// runs compare, filter and send again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_failure: Option<String>,
 }
 
 pub(crate) fn outcome(settings: &Settings, error: Option<&str>) -> Result<()> {
@@ -39,7 +44,7 @@ pub(crate) fn update_for(
     let _guard = DeliveryGuard(file);
     let path = settings.state_dir.join(&settings.machine).join(filename);
     no_symlinks(&path)?;
-    let stored = if path.try_exists()? {
+    let mut stored = if path.try_exists()? {
         Some(fs::read(&path)?)
     } else {
         None
@@ -58,7 +63,7 @@ pub(crate) fn update_for(
     let error = decide(state.error.as_deref());
     let error = error.as_deref();
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let send = match error {
+    let undelivered = match error {
         Some(error) => {
             state.sent_at == 0
                 || state.delivered_error.as_deref() != Some(error)
@@ -67,12 +72,12 @@ pub(crate) fn update_for(
         None => state.delivered_error.is_some(),
     };
     state.error = error.map(str::to_owned);
-    // Every sync reaches this. Only a changed outcome may touch the disk.
-    let serialized = serde_json::to_vec(&state)?;
-    if stored.as_deref() != Some(serialized.as_slice()) {
-        atomic_write(&path, &serialized)?;
+    if !undelivered || settings.alert.is_none() {
+        state.delivery_failure = None;
     }
-    if !send || (settings.alert.is_none() && settings.alert_command.is_empty()) {
+    // Every sync reaches this. Only a changed outcome may touch the disk.
+    store(&path, &state, &mut stored)?;
+    if !undelivered || (settings.alert.is_none() && settings.alert_command.is_empty()) {
         return Ok(());
     }
     let message = error.map_or_else(
@@ -80,10 +85,10 @@ pub(crate) fn update_for(
         |e| format!("Ratatoskr {}: {e}", settings.machine),
     );
     if let Some(alert) = &settings.alert {
-        if let Err(error) = alert.deliver(&message) {
-            state.error = Some(format!("{message}; alert delivery failed: {error:#}"));
-            atomic_write(&path, &serde_json::to_vec(&state)?)?;
-            return Err(error.context("Alert delivery failed"));
+        if let Err(failure) = alert.deliver(&message) {
+            state.delivery_failure = Some(format!("{failure:#}"));
+            store(&path, &state, &mut stored)?;
+            return Err(failure.context("Alert delivery failed"));
         }
     } else {
         let (program, args) = settings
@@ -101,10 +106,19 @@ pub(crate) fn update_for(
             output.status
         );
     }
-    state.error = error.map(str::to_owned);
     state.delivered_error = error.map(str::to_owned);
+    state.delivery_failure = None;
     state.sent_at = now;
-    atomic_write(&path, &serde_json::to_vec(&state)?)
+    store(&path, &state, &mut stored)
+}
+
+fn store(path: &Path, state: &State, stored: &mut Option<Vec<u8>>) -> Result<()> {
+    let bytes = serde_json::to_vec(state)?;
+    if stored.as_ref() != Some(&bytes) {
+        atomic_write(path, &bytes)?;
+        *stored = Some(bytes);
+    }
+    Ok(())
 }
 
 struct DeliveryGuard(fs::File);
@@ -128,7 +142,13 @@ pub(crate) fn current_error(settings: &Settings, filename: &str) -> Result<Optio
         return Ok(None);
     }
     let state: State = serde_json::from_slice(&fs::read(path)?)?;
-    Ok(state.error)
+    Ok(match (state.error, state.delivery_failure) {
+        (error, None) => error,
+        (error, Some(failure)) => Some(format!(
+            "{}; alert delivery failed: {failure}",
+            error.as_deref().unwrap_or("Operation recovered")
+        )),
+    })
 }
 
 #[cfg(test)]
