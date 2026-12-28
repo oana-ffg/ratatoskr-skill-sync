@@ -3,6 +3,8 @@ import { test, expect, vi } from "vitest";
 import { EditorView, runScopeHandlers } from "@codemirror/view";
 import {
   copyLineDown,
+  selectAll,
+  deleteCharBackward,
   copyLineUp,
   moveLineDown,
   moveLineUp,
@@ -16,6 +18,7 @@ import {
   findPrevious,
   openSearchPanel,
   setSearchQuery,
+  replaceAll,
 } from "@codemirror/search";
 import MarkdownEditor from "./MarkdownEditor.svelte";
 import { fixture, oracle } from "../../tests/fixture";
@@ -134,13 +137,14 @@ function typeBurst(view: EditorView, position: number, text: string) {
 function mountSource(
   value: string,
   analysis: Analysis = { blocks: [], variables: [], diagnostics: [] },
+  frontmatter: Info["frontmatter"] | null = null,
 ) {
   const changed = vi.fn();
   const rendered = render(MarkdownEditor, {
     label: "Editor",
     value,
     analysis,
-    frontmatter: null,
+    frontmatter,
     onchange: changed,
     onselection: vi.fn(),
     onblock: vi.fn(),
@@ -150,6 +154,111 @@ function mountSource(
   )!;
   return { ...rendered, view, changed };
 }
+
+function mountSkill(newline = "\n") {
+  const header = "---\nname: example\ndescription: Example\n---\n".replaceAll(
+    "\n",
+    newline,
+  );
+  const body = "# Example\nSecond line".replaceAll("\n", newline);
+  const value = header + body;
+  const info = oracle("editor_view", { markdown: value, metadata: "" }) as Info;
+  const editor = mountSource(value, undefined, info.frontmatter);
+  return {
+    ...editor,
+    header,
+    body,
+    start: header.replaceAll("\r\n", "\n").length,
+  };
+}
+
+test.each(["\n", "\r\n"])(
+  "Backspace stops at the first visible character (%j)",
+  (newline) => {
+    const { view, changed, header, body, start } = mountSkill(newline);
+    const backspace = () =>
+      runScopeHandlers(
+        view,
+        new KeyboardEvent("keydown", { key: "Backspace", keyCode: 8 }),
+        "editor",
+      );
+    expect(backspace()).toBe(true);
+    moveLineUp(view);
+    expect(view.state.selection.main.head).toBe(start);
+    expect(changed).not.toHaveBeenCalled();
+    typeBurst(view, start, "!");
+    expect(changed).toHaveBeenLastCalledWith(header + "!" + body);
+    backspace();
+    backspace();
+    expect(view.state.field(sourceField).source).toBe(header + body);
+    expect(changed).toHaveBeenCalledTimes(2);
+  },
+);
+
+test("Select All replaces just the body, even when the body becomes empty", () => {
+  const { view, header, start, body } = mountSkill("\r\n");
+  selectAll(view);
+  expect(view.state.selection.main.from).toBe(start);
+  view.dispatch(view.state.replaceSelection("New body"));
+  expect(view.state.field(sourceField).source).toBe(header + "New body");
+  undo(view);
+  expect(view.state.field(sourceField).source).toBe(header + body);
+  view.dispatch({ selection: { anchor: view.state.doc.length, head: 0 } });
+  deleteCharBackward(view);
+  deleteCharBackward(view);
+  expect(view.state.field(sourceField).source).toBe(header);
+  expect(view.state.selection.main.head).toBe(start);
+});
+
+test("Find and Replace follows the visible scope across mode switches", async () => {
+  const { view, header, body, rerender, container } = mountSkill();
+  openSearchPanel(view);
+  view.dispatch({
+    effects: setSearchQuery.of(
+      new SearchQuery({
+        search: "Example",
+        caseSensitive: true,
+        replace: "Edited",
+      }),
+    ),
+  });
+  const count = () => container.querySelector(".find-count")?.textContent;
+  expect(count()).toBe("1 match");
+  await rerender({ raw: true });
+  expect(count()).toBe("2 matches");
+  selectAll(view);
+  expect(view.state.selection.main.from).toBe(0);
+  await rerender({ raw: false });
+  expect(count()).toBe("1 match");
+  expect(view.state.selection.main.from).toBe(header.length);
+  replaceAll(view);
+  expect(view.state.field(sourceField).source).toBe(
+    header + body.replace("Example", "Edited"),
+  );
+});
+
+test("source edits and undo move the boundary before analysis catches up", async () => {
+  const { view, header, body, rerender, component } = mountSkill();
+  await rerender({ raw: true });
+  const at = header.indexOf("Example");
+  view.dispatch({
+    changes: { from: at, insert: "Longer " },
+    selection: { anchor: at },
+  });
+  const longer = header.replace("Example", "Longer Example");
+  expect(view.state.field(sourceField).source).toBe(longer + body);
+  await rerender({ raw: false, value: longer + body });
+  expect(view.state.selection.main.head).toBe(longer.length);
+  deleteCharBackward(view);
+  expect(view.state.field(sourceField).source).toBe(longer + body);
+  undo(view);
+  expect(view.state.field(sourceField).source).toBe(header + body);
+  component.replace(longer + body);
+  view.dispatch({ selection: { anchor: 0 } });
+  expect(view.state.selection.main.head).toBe(longer.length);
+  deleteCharBackward(view);
+  expect(view.state.field(sourceField).source).toBe(longer + body);
+});
 
 test("undoing a burst of typing restores the exact source, line endings included", () => {
   const original = "first\r\nsecond\nthird\r\n";

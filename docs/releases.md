@@ -44,6 +44,10 @@ sync becomes stale. The local watchdog must distinguish an intentional **Quit**
 or disabled login startup from a crash; an external monitor needs an explicitly
 configured destination. Neither is installed by this change.
 
+## v0.4.1 release notes
+
+- **Backspace at the start of a skill now leaves its YAML header intact.** Select All and Find and Replace also stay in the skill body. Switch to Markdown source to edit the header directly.
+
 ## v0.4.0 release notes
 
 - **An open Mac app now updates as soon as you are not using it.** After the nightly check finds a release, Ratatoskr installs it, restarts and reopens its window in the background the next time the app is not in focus and has no unsaved edits, open dialogs or running operations. It no longer waits 30 minutes or leaves the window closed. Turn off **Settings → Updates → Restart to update when Ratatoskr isn’t in focus** to keep updates waiting until you close the window.

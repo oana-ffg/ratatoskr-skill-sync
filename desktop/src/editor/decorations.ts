@@ -11,6 +11,7 @@ import {
   type DecorationSet,
 } from "@codemirror/view";
 import { type Analysis, type Block, agentName, title } from "../api";
+import { bodyStart, frontmatterProtection } from "./frontmatter";
 import { onlyBoxes } from "./only-box";
 import {
   editorPosition,
@@ -112,20 +113,20 @@ function blockDimension(block: Block): string {
         ? "os"
         : "machine";
 }
-function build(p: Presentation, doc: Text): DecorationSet {
+function build(p: Presentation, doc: Text, start: number): DecorationSet {
   const viewLength = doc.length;
   if (p.raw) return Decoration.none;
   const at = editorPosition(p);
   const ranges: Range<Decoration>[] = [];
   const valid = (from: number, to: number) =>
     from >= 0 && at(to) <= viewLength && from < to;
-  if (p.frontmatter && valid(p.frontmatter.from, p.frontmatter.to))
+  if (start)
     ranges.push(
       Decoration.replace({
         block: true,
         atomic: true,
         inclusiveEnd: false,
-      }).range(at(p.frontmatter.from), at(p.frontmatter.to)),
+      }).range(0, start),
     );
   let diagnostics = p.analysis.diagnostics;
   for (const { block, opening, closing, box } of placedBlocks(p, doc)) {
@@ -167,10 +168,7 @@ function build(p: Presentation, doc: Text): DecorationSet {
       );
   }
   for (const v of p.analysis.variables) {
-    if (
-      valid(v.range.from, v.range.to) &&
-      !(p.frontmatter && v.range.from < p.frontmatter.to)
-    )
+    if (valid(v.range.from, v.range.to) && at(v.range.from) >= start)
       ranges.push(
         Decoration.replace({
           widget: new VariablePill(v.name, v.value),
@@ -218,7 +216,8 @@ export const decorationField = StateField.define<DecorationSet>({
   update(value, tr) {
     let next = value.map(tr.changes);
     for (const effect of tr.effects) {
-      if (effect.is(present)) next = build(effect.value, tr.state.doc);
+      if (effect.is(present))
+        next = build(effect.value, tr.newDoc, tr.state.field(bodyStart));
       if (effect.is(openedLine)) next = releaseLine(next, effect.value);
     }
     return next;
@@ -226,6 +225,7 @@ export const decorationField = StateField.define<DecorationSet>({
   provide: (field) => EditorView.decorations.from(field),
 });
 export const structuredDecorations: Extension = [
+  frontmatterProtection,
   decorationField,
   onlyBoxes,
   EditorView.atomicRanges.of((view) =>
