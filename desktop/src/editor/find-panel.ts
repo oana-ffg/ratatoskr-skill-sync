@@ -10,6 +10,7 @@ import {
   selectMatches,
   setSearchQuery,
 } from "@codemirror/search";
+import { bodyStart } from "./frontmatter";
 import type { EditorState } from "@codemirror/state";
 import {
   runScopeHandlers,
@@ -88,12 +89,13 @@ class FindPanel implements Panel {
       this.query = query;
       this.showQuery();
     }
-    // Counting walks the whole document, so only a new query or text recounts; moving between
-    // matches only looks up which one is selected.
-    if (queryChanged || update.docChanged)
-      this.matches = findMatches(update.state, query);
-    if (queryChanged || update.docChanged || update.selectionSet)
-      this.showCount(update.state);
+    // Moving between matches only looks up the current selection.
+    const recount =
+      queryChanged ||
+      update.docChanged ||
+      update.startState.field(bodyStart) !== update.state.field(bodyStart);
+    if (recount) this.matches = findMatches(update.state, query);
+    if (recount || update.selectionSet) this.showCount(update.state);
   }
 
   private commit() {

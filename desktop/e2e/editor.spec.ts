@@ -15,6 +15,30 @@ async function append(page: Page, text: string) {
   await page.keyboard.insertText(text);
 }
 
+test("the first visible line is the start of the skill for keyboard edits", async ({
+  page,
+}) => {
+  const backend = editorFixture();
+  const header = "---\nname: recordings\ndescription: Short.\n---\n";
+  backend.writeExternal({ markdown: header + "# Title\nNext line" });
+  await installFixture(page, (cmd, args) => backend.invoke(cmd, args));
+  await openEditor(page);
+  const editor = page.getByRole("textbox", { name: "Skill Markdown editor" });
+  await editor.press("ControlOrMeta+Home");
+  await editor.press("Backspace");
+  await expect(page.getByText("Unsaved changes", { exact: true })).toHaveCount(
+    0,
+  );
+  await editor.press("ControlOrMeta+Shift+k");
+  await expect(editor).toHaveText("Next line");
+  await editor.press("ControlOrMeta+a");
+  await page.keyboard.type("Replacement");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect
+    .poll(() => backend.document.markdown)
+    .toBe(header + "Replacement");
+});
+
 test("long edits survive refresh ticks and refocus without error banners", async ({
   page,
 }) => {
