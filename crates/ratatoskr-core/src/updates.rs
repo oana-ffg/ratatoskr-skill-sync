@@ -574,6 +574,16 @@ pub enum UpdateKind {
     Helper,
 }
 
+const DESKTOP_NOTIFICATION: &str = "desktop-update-notification.json";
+
+/// An idle tick can retry a more specific update failure, but must not overwrite
+/// it or mistake a recovery's delivery diagnostic for a current problem.
+pub fn report_desktop_overdue(settings: &crate::Settings) -> Result<()> {
+    crate::notifications::update_for(settings, DESKTOP_NOTIFICATION, |current| {
+        Some(current.unwrap_or(DESKTOP_OVERDUE).to_owned())
+    })
+}
+
 /// Unrelated sync successes must not clear an update alert.
 pub fn report_outcome(
     settings: &crate::Settings,
@@ -581,7 +591,7 @@ pub fn report_outcome(
     kind: UpdateKind,
 ) -> Result<()> {
     let filename = match kind {
-        UpdateKind::Desktop => "desktop-update-notification.json",
+        UpdateKind::Desktop => DESKTOP_NOTIFICATION,
         UpdateKind::Helper => "helper-update-notification.json",
     };
     crate::notifications::outcome_for(settings, error, filename)

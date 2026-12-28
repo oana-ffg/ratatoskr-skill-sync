@@ -1,5 +1,7 @@
 //! Desktop update command orchestration; transport and policy stay separate.
 use super::*;
+#[cfg(any(not(target_os = "macos"), test))]
+use crate::desktop_updates::AutomaticOutcome;
 #[cfg(not(target_os = "macos"))]
 use crate::desktop_updates::automatic_update_with;
 use crate::desktop_updates::{UpdateContext, manual_update_with};
@@ -241,6 +243,28 @@ pub(crate) fn restart_idle_update(app: &tauri::AppHandle) -> anyhow::Result<()> 
     crate::window_lifecycle::quiet_restart_if_idle(app)
 }
 
+// A watchdog notification failure is already recorded. Reporting it again as
+// an update failure would replace the original problem and attempt a second send.
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn report_automatic_result(
+    context: &UpdateContext,
+    result: anyhow::Result<AutomaticOutcome>,
+    launch: bool,
+) -> Reply<AutomaticOutcome> {
+    match result {
+        Ok(outcome) if outcome.overdue => {
+            context
+                .report_overdue()
+                .map_err(|error| format!("{error:#}"))?;
+            Ok(outcome)
+        }
+        Ok(outcome) if !(outcome.checked || outcome.installed || (cfg!(windows) && launch)) => {
+            Ok(outcome)
+        }
+        other => update_result(context, other),
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(crate) async fn automatic_update(
     app: tauri::AppHandle,
@@ -290,22 +314,13 @@ pub(crate) async fn automatic_update(
                 },
             )
         })();
-        let report = (cfg!(windows) && launch)
-            || result
-                .as_ref()
-                .map_or(true, |outcome| outcome.checked || outcome.installed);
-        let result = result.map(|outcome| {
+        let result = report_automatic_result(&context, result, launch).map(|outcome| {
             if install {
                 outcome.installed
             } else {
                 outcome.available
             }
         });
-        let result = if report {
-            update_result(&context, result)
-        } else {
-            result.map_err(|e| format!("{e:#}"))
-        };
         let restart = installed;
         // Installation succeeded even if alert recovery delivery failed; never lose that error.
         if restart {

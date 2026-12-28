@@ -71,10 +71,10 @@ pub(crate) fn update_for(
         }
         None => state.delivered_error.is_some(),
     };
-    state.error = error.map(str::to_owned);
-    if !undelivered || settings.alert.is_none() {
+    if state.error.as_deref() != error || !undelivered || settings.alert.is_none() {
         state.delivery_failure = None;
     }
+    state.error = error.map(str::to_owned);
     // Every sync reaches this. Only a changed outcome may touch the disk.
     store(&path, &state, &mut stored)?;
     if !undelivered || (settings.alert.is_none() && settings.alert_command.is_empty()) {

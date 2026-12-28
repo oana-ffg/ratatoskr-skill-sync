@@ -103,18 +103,25 @@ impl UpdateContext {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn report_overdue(&self) -> Result<()> {
-        const OVERDUE: &str = core::updates::DESKTOP_OVERDUE;
-        if let Some(settings) = &self.workspace
-            && core::job_status(settings)?
-                .desktop_update_error
-                .is_some_and(|error| !error.starts_with(OVERDUE))
-        {
-            // Preserve the specific failure and its delivery/deduplication history.
-            return Ok(());
+    fn alert_settings(&self) -> Option<std::borrow::Cow<'_, Settings>> {
+        let settings = self.workspace.as_ref()?;
+        // The resident Windows controller owns native transition toasts.
+        #[cfg(windows)]
+        if matches!(settings.alert, Some(core::AlertSettings::System)) {
+            let mut alerts = settings.clone();
+            alerts.alert = None;
+            alerts.alert_command.clear();
+            return Some(std::borrow::Cow::Owned(alerts));
         }
-        self.report_outcome(Some(OVERDUE))
+        Some(std::borrow::Cow::Borrowed(settings))
+    }
+
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub(crate) fn report_overdue(&self) -> Result<()> {
+        if let Some(settings) = self.alert_settings() {
+            core::updates::report_desktop_overdue(&settings)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn report_outcome(&self, error: Option<&str>) -> Result<()> {
@@ -124,22 +131,11 @@ impl UpdateContext {
         )?;
         #[cfg(windows)]
         let error = error.or(installation_error.as_deref());
-        if let Some(settings) = &self.workspace {
-            // The resident Windows controller owns native transition toasts.
-            // Keep the updater ledger and optional remote/custom transports.
-            #[cfg(windows)]
-            let settings = &{
-                let mut alerts = settings.clone();
-                if matches!(alerts.alert, Some(core::AlertSettings::System)) {
-                    alerts.alert = None;
-                    alerts.alert_command.clear();
-                }
-                alerts
-            };
-            core::updates::report_outcome(settings, error, core::updates::UpdateKind::Desktop)?;
+        if let Some(settings) = self.alert_settings() {
+            core::updates::report_outcome(&settings, error, core::updates::UpdateKind::Desktop)?;
             if error.is_none() {
                 // A successful desktop check owns the bundled helper's update health.
-                core::updates::report_outcome(settings, None, core::updates::UpdateKind::Helper)?;
+                core::updates::report_outcome(&settings, None, core::updates::UpdateKind::Helper)?;
             }
         }
         // Without a workspace there is no configured alert transport; the command returns
@@ -151,6 +147,7 @@ impl UpdateContext {
 #[cfg(any(not(target_os = "macos"), test))]
 pub(crate) struct AutomaticOutcome {
     pub checked: bool,
+    pub overdue: bool,
     pub available: bool,
     pub installed: bool,
 }
@@ -169,6 +166,7 @@ pub(crate) fn automatic_update_with<U>(
     let settings = context.settings();
     let mut outcome = AutomaticOutcome {
         checked: false,
+        overdue: false,
         available: false,
         installed: false,
     };
@@ -181,7 +179,7 @@ pub(crate) fn automatic_update_with<U>(
     if pending.as_ref().is_some_and(|(saved, _)| saved != settings) {
         *pending = None;
     }
-    let outcome = (|| -> Result<AutomaticOutcome> {
+    let mut outcome = (|| -> Result<AutomaticOutcome> {
         if (launch || !install) && state.due(settings, now, launch)? {
             state.record_attempt(&context.state_path, settings, now)?;
             *pending = None;
@@ -216,10 +214,10 @@ pub(crate) fn automatic_update_with<U>(
     })()?;
     // A failed check is reported by the command layer with its specific cause.
     // Successful work recovers there too; only an idle, overdue tick needs a watchdog alert.
-    #[cfg(not(target_os = "macos"))]
-    if !outcome.checked && !outcome.installed && state.overdue(settings, now)? {
-        context.report_overdue()?;
-    }
+    outcome.overdue = cfg!(not(target_os = "macos"))
+        && !outcome.checked
+        && !outcome.installed
+        && state.overdue(settings, now)?;
     Ok(outcome)
 }
 
