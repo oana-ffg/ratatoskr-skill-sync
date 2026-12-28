@@ -1,4 +1,4 @@
-import { SourceText, minimalChange } from "./source";
+import { SourceText, minimalChange, setSource } from "./source";
 import { test, expect } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -72,6 +72,7 @@ test("CodeMirror decorations never change saved bytes, commands preserve CRLF ex
       to: view.state.doc.length,
       insert: new SourceText(result.markdown).normalized,
     },
+    effects: setSource.of(result.markdown),
   });
   expect(
     view.state.sliceDoc(0, view.state.doc.length).replaceAll("\n", "\r\n"),
