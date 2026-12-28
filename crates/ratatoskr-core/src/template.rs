@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
+use serde::Serialize;
 use std::{collections::BTreeMap, sync::LazyLock};
 
 pub(crate) fn selectors_match(selectors: &toml::Table, context: &toml::Table) -> Result<bool> {
@@ -107,8 +108,6 @@ fn marker_line(source: &str, marker: std::ops::Range<usize>) -> std::ops::Range<
         marker
     }
 }
-
-use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TextRange {

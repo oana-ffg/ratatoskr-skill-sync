@@ -13,12 +13,8 @@ import {
   type TransactionSpec,
 } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
-import {
-  editorPosition,
-  openedLine,
-  placedBlocks,
-  present,
-} from "./presentation";
+import { openedLine, placedBlocks, present } from "./presentation";
+import { bodyStart } from "./frontmatter";
 import { setSource } from "./source";
 
 /**
@@ -54,9 +50,7 @@ export const edgeField = StateField.define<Edges>({
       if (!effect.is(present)) continue;
       const doc = tr.state.doc;
       // Hidden frontmatter counts as the start of the file: no line above a box to step to.
-      const firstLine = effect.value.frontmatter
-        ? editorPosition(effect.value)(effect.value.frontmatter.to)
-        : 0;
+      const firstLine = tr.state.field(bodyStart);
       const ranges = [];
       for (const { box } of placedBlocks(effect.value, doc)) {
         if (!box) continue;
@@ -196,9 +190,11 @@ function keepMarkers(
  * A whole-line delete or cut with a line break that belongs to an edge. It takes the break on the
  * other side of the line instead, or none if both are edges, which leaves a box's only line empty.
  */
-function removeLine(doc: Text, edges: Edges, line: Line): TransactionSpec {
+function removeLine(state: EditorState, line: Line): TransactionSpec {
+  const { doc } = state;
+  const edges = state.field(edgeField);
   const free = (from: number) =>
-    from >= 0 &&
+    from >= state.field(bodyStart) &&
     from < doc.length &&
     !edgesTouching(edges, from, from + 1).length;
   const breakAfter = free(line.to);
@@ -221,7 +217,7 @@ const guardEdits = EditorState.transactionFilter.of((tr) => {
   const event = tr.annotation(Transaction.userEvent);
   if (
     !tr.docChanged ||
-    !edges.size ||
+    (!edges.size && event !== "delete.line") ||
     !event ||
     !guardedEdit.test(event) ||
     tr.effects.some((effect) => effect.is(setSource))
@@ -251,13 +247,24 @@ const guardEdits = EditorState.transactionFilter.of((tr) => {
   // One selection range always makes one change.
   if (changes.length !== 1 || changes[0].from === changes[0].to) return tr;
   const [change] = changes;
-  if (!edgesTouching(edges, change.from, change.to).length) return tr;
+  const start = tr.startState.field(bodyStart);
+  // Delete Line normally takes the preceding newline, which on the first
+  // visible line belongs to the hidden header.
+  const firstLine = event === "delete.line" && change.from === start - 1;
+  if (!firstLine && !edgesTouching(edges, change.from, change.to).length)
+    return tr;
   const doc = tr.startState.doc;
   const { main } = tr.startState.selection;
   let guarded: TransactionSpec | null;
   if (main.empty && (event === "delete.line" || event === "delete.cut"))
-    guarded = removeLine(doc, edges, doc.lineAt(main.head));
-  else if (main.empty && event.startsWith("delete")) {
+    guarded = removeLine(tr.startState, doc.lineAt(main.head));
+  else if (firstLine) {
+    const to = Math.min(change.to + 1, doc.length);
+    guarded = keepMarkers(edges, { from: start, to, insert: "" }, main) ?? {
+      changes: { from: start, to },
+      selection: EditorSelection.cursor(start),
+    };
+  } else if (main.empty && event.startsWith("delete")) {
     const edge = edgesTouching(edges, change.from, change.to).find(
       (span) => span.from === change.from && span.to === change.to,
     );
@@ -290,21 +297,26 @@ function restingPosition(state: EditorState, head: number): number {
   return resting;
 }
 
-// Selections keep their ends so Select All and friends still reach the markers.
+// Selections can include box markers, but never the hidden skill header.
+// Also correct history restores and mode switches, which can bypass keymaps.
 const keepCaretVisible = EditorView.updateListener.of((update) => {
   const { main } = update.state.selection;
-  if (
-    !main.empty ||
-    !(
-      update.docChanged ||
-      update.selectionSet ||
-      update.transactions.some((tr) => tr.effects.some((e) => e.is(present)))
-    )
-  )
+  if (!(
+    update.docChanged ||
+    update.selectionSet ||
+    update.transactions.some((tr) => tr.effects.some((e) => e.is(present)))
+  ))
     return;
-  const resting = restingPosition(update.state, main.head);
-  if (resting !== main.head)
-    update.view.dispatch({ selection: { anchor: resting } });
+  const start = update.state.field(bodyStart);
+  const anchor = Math.max(start, main.anchor);
+  const head = Math.max(start, main.head);
+  if (anchor === head) {
+    const resting = restingPosition(update.state, head);
+    if (resting !== main.head || !main.empty)
+      update.view.dispatch({ selection: { anchor: resting } });
+  } else if (main.from < start) {
+    update.view.dispatch({ selection: { anchor, head } });
+  }
 });
 
 /** ArrowUp or ArrowDown out of a sealed box opens the line that is missing beyond it. */
