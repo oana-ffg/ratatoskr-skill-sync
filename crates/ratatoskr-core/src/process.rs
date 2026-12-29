@@ -29,9 +29,13 @@ pub(crate) fn output_within(mut command: Command, limit: Duration) -> io::Result
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    #[cfg(windows)]
+    let job = Job::containing(&mut child)?;
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let Some(status) = wait_until(&mut child, deadline)? else {
+        #[cfg(windows)]
+        job.terminate()?;
         stop(&mut child)?;
         return Err(timed_out(limit));
     };
@@ -45,6 +49,48 @@ pub(crate) fn output_within(mut command: Command, limit: Duration) -> io::Result
         stdout: read(stdout)?,
         stderr: read(stderr)?,
     })
+}
+
+/// `git.exe` on Windows is usually a launcher that starts the real Git, and stopping a process there
+/// leaves its children running. The job holds them all.
+#[cfg(windows)]
+struct Job(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl Job {
+    fn containing(child: &mut Child) -> io::Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: a null name and null attributes ask for an unnamed job with default security.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the handle was just created and has no other owner.
+        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
+        // SAFETY: both handles are open for the duration of the call.
+        let assigned = unsafe { AssignProcessToJobObject(handle, child.as_raw_handle()) };
+        // A command that has already finished cannot join a job, and needs no stopping.
+        if assigned == 0 {
+            let error = io::Error::last_os_error();
+            if child.try_wait()?.is_none() {
+                return Err(error);
+            }
+        }
+        Ok(job)
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: the job owns its handle, which stays open for the duration of the call.
+        let terminated = unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0.as_raw_handle(), 1)
+        };
+        if terminated == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 fn timed_out(limit: Duration) -> io::Error {
@@ -126,6 +172,27 @@ mod tests {
         let error = output_within(slow, Duration::from_millis(200)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// Like Git for Windows, whose `git.exe` starts the real Git and waits for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_command_past_its_limit_takes_the_process_it_launched_with_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut launcher = command("cmd");
+        launcher
+            .current_dir(directory.path())
+            .args(["/C", "echo started > started & cmd /C later.cmd & exit 0"]);
+        std::fs::write(
+            directory.path().join("later.cmd"),
+            "ping -n 6 127.0.0.1 > nul\r\necho late > late\r\n",
+        )
+        .unwrap();
+        let error = output_within(launcher, Duration::from_secs(2)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(directory.path().join("started").exists());
+        std::thread::sleep(Duration::from_secs(8));
+        assert!(!directory.path().join("late").exists());
     }
 
     #[cfg(unix)]
