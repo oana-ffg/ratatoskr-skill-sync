@@ -127,6 +127,12 @@ fn duplicates_in(settings: &Settings, actual_home: &Path) -> Result<Vec<LegacySk
         .into_iter()
         .filter(|s| s.project.is_none() && s.enabled)
     {
+        let path = legacy.join(&skill.name);
+        // Every live plan runs this. Without an old copy there is no need to read the skill.
+        if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
         let document = crate::read_skill(settings, None, &skill.name)?;
         let meta: toml::Table = toml::from_str(&document.metadata)?;
         if let Some(target) = meta.get("target")
@@ -137,11 +143,7 @@ fn duplicates_in(settings: &Settings, actual_home: &Path) -> Result<Vec<LegacySk
         {
             continue;
         }
-        let path = legacy.join(&skill.name);
         no_symlinks(&path)?;
-        if !path.try_exists()? {
-            continue;
-        }
         ensure!(
             path.is_dir(),
             "Legacy skill is not a directory: {}",
