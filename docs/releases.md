@@ -46,7 +46,7 @@ configured destination. Neither is installed by this change.
 
 ## v0.4.2 release notes
 
-- **A sync no longer waits forever for a Git fetch or push, a secret store command or your alert command.** Git fetch and push stop after 5 minutes, secret store commands such as gopass and the macOS Keychain after 2, and a configured alert command after 10. The failure is then recorded, and a stopped fetch, push or secret lookup is handled like any other sync error.
+- **Ratatoskr now limits how long it waits for Git fetch and push, secret store commands and your configured alert command.** Git fetch and push stop after 5 minutes, secret store commands such as gopass and the macOS Keychain after 2, and a configured alert command after 10.
 - **Each sync fetches only the branch it deploys.** A renamed or deleted remote branch still fails the sync.
 - **A Pushover, ntfy or system notification that cannot be delivered no longer replaces the problem it reports.** You see the original problem and the delivery failure together. While the problem lasts, Ratatoskr keeps trying to deliver the original alert. On Windows, an undelivered recovery message no longer hides the overdue update reminder.
 - **The desktop app opens and shows the error when a skill has an invalid target selector or no `SKILL.md`,** instead of failing to load. This applies when no old Codex copy of that skill exists. A `skill.toml` that is not valid TOML can still stop it from loading.
