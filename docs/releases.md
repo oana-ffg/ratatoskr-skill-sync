@@ -46,11 +46,11 @@ configured destination. Neither is installed by this change.
 
 ## v0.4.2 release notes
 
-- **A background sync no longer waits forever when Git, a secret store or an alert command stops responding.** Git fetch and push now stop after 5 minutes, secret stores after 2 and a configured alert command after 10. The run then fails and alerts you, instead of hanging without a word.
+- **A sync no longer waits forever for a Git fetch or push, a secret store command or your alert command.** Git fetch and push stop after 5 minutes, secret store commands such as gopass and the macOS Keychain after 2, and a configured alert command after 10. The failure is then recorded, and a stopped fetch, push or secret lookup is handled like any other sync error.
 - **Each sync fetches only the branch it deploys.** A renamed or deleted remote branch still fails the sync.
-- **An alert that cannot be delivered no longer replaces the problem it reports.** You see the original problem and the delivery failure together, and once alerts work again you get the original problem and its recovery once each. On Windows, an undelivered recovery message no longer hides the overdue update reminder.
-- **The desktop app opens and shows the error when a skill has a broken `[target]` or no `SKILL.md`,** instead of failing to load. This applies when no old Codex copy of that skill exists.
-- Macs on v0.4.1 receive this update through the launchd helper, with automatic updates and Background sync enabled. Windows on v0.4.1 receives it through the running tray's supervised updater.
+- **A Pushover, ntfy or system notification that cannot be delivered no longer replaces the problem it reports.** You see the original problem and the delivery failure together. While the problem lasts, Ratatoskr keeps trying to deliver the original alert. On Windows, an undelivered recovery message no longer hides the overdue update reminder.
+- **The desktop app opens and shows the error when a skill has an invalid target selector or no `SKILL.md`,** instead of failing to load. This applies when no old Codex copy of that skill exists. A `skill.toml` that is not valid TOML can still stop it from loading.
+- Macs on v0.4.1 receive this update through the launchd helper, with automatic updates and Background sync enabled. Windows on v0.4.1 receives it through the running tray's supervised updater, with automatic updates enabled.
 
 ## v0.4.1 release notes
 
