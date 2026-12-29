@@ -1,4 +1,7 @@
-use std::process::Command;
+use std::io::{self, Read};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 /// Captured child processes must never create a console in the background helper.
 /// This flag is scoped to each child, so the interactive CLI remains a console app.
@@ -13,4 +16,126 @@ pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     }
     #[cfg(not(windows))]
     command
+}
+
+/// Runs a command that may wait for a network or a prompt, and stops it at the limit.
+///
+/// The child stays in our process group: an interactive Git may still ask for a passphrase on
+/// the terminal, which the system refuses to a background group.
+pub(crate) fn output_within(mut command: Command, limit: Duration) -> io::Result<Output> {
+    let deadline = Instant::now() + limit;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let Some(status) = wait_until(&mut child, deadline)? else {
+        stop(&mut child)?;
+        return Err(timed_out(limit));
+    };
+    // A descendant can keep the pipes open after the command itself has exited.
+    let read = |pipe: Receiver<io::Result<Vec<u8>>>| {
+        pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| timed_out(limit))?
+    };
+    Ok(Output {
+        status,
+        stdout: read(stdout)?,
+        stderr: read(stderr)?,
+    })
+}
+
+fn timed_out(limit: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("no result within {} seconds", limit.as_secs()),
+    )
+}
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<io::Result<Vec<u8>>> {
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = pipe.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut bytes));
+        // The receiver is gone only after a timeout, which has already been reported.
+        let _ = sender.send(result.map(|_| bytes));
+    });
+    receiver
+}
+
+fn wait_until(
+    child: &mut Child,
+    deadline: Instant,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn stop(child: &mut Child) -> io::Result<()> {
+    // Git removes its lock files on SIGTERM. A lock left behind would block every later sync.
+    #[cfg(unix)]
+    {
+        // SAFETY: the child has not been reaped, so its process ID cannot have been reused.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        if wait_until(child, Instant::now() + Duration::from_secs(5))?.is_some() {
+            return Ok(());
+        }
+    }
+    child.kill()?;
+    child.wait()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_within_its_limit_keeps_its_output_and_status() {
+        let mut git = command("git");
+        git.arg("--version");
+        let output = output_within(git, Duration::from_secs(60)).unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.starts_with(b"git version"));
+
+        let mut git = command("git");
+        git.arg("no-such-command");
+        let output = output_within(git, Duration::from_secs(60)).unwrap();
+        assert!(!output.status.success());
+        assert!(!output.stderr.is_empty());
+    }
+
+    #[test]
+    fn a_command_past_its_limit_is_stopped() {
+        let mut slow = command(if cfg!(windows) { "ping" } else { "sleep" });
+        slow.args(if cfg!(windows) {
+            &["-n", "60", "127.0.0.1"][..]
+        } else {
+            &["60"][..]
+        });
+        let started = Instant::now();
+        let error = output_within(slow, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_descendant_holding_the_output_open_cannot_outlast_the_limit() {
+        let mut shell = command("sh");
+        shell.args(["-c", "sleep 60 & exit 0"]);
+        let started = Instant::now();
+        let error = output_within(shell, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
 }

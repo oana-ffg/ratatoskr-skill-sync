@@ -10,6 +10,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// The slowest alert commands try a second channel after the first one times out.
+const ALERT_COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 #[derive(Default, Deserialize, Serialize)]
 struct State {
     #[serde(default)]
@@ -95,10 +98,9 @@ pub(crate) fn update_for(
             .alert_command
             .split_first()
             .context("No alert program configured")?;
-        let output = crate::process::command(program)
-            .args(args)
-            .arg(message)
-            .output()
+        let mut command = crate::process::command(program);
+        command.args(args).arg(message);
+        let output = crate::process::output_within(command, ALERT_COMMAND_LIMIT)
             .context("Run configured alert command")?;
         ensure!(
             output.status.success(),

@@ -376,6 +376,10 @@ impl std::fmt::Display for GitFailure {
 }
 impl std::error::Error for GitFailure {}
 
+/// Generous for a slow connection or a credential prompt. Without it, one stalled connection stops
+/// every later scheduled sync without an alert.
+const NETWORK_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     git_command(root, args, None)
 }
@@ -390,13 +394,24 @@ fn git_command(root: &Path, args: &[&str], paths: Option<&[PathBuf]>) -> Result<
     if let Some(paths) = paths {
         command.arg("--").args(paths);
     }
-    let output = command.output().context("Run Git")?;
-    if !output.status.success() {
-        return Err(GitFailure {
-            operation: args.first().copied().unwrap_or("inspect").into(),
-            message: String::from_utf8_lossy(&output.stderr).trim().into(),
+    let operation = args.first().copied().unwrap_or("inspect");
+    let failure = |message: String| GitFailure {
+        operation: operation.into(),
+        message,
+    };
+    let output = if matches!(operation, "fetch" | "pull" | "push") {
+        match crate::process::output_within(command, NETWORK_LIMIT) {
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(failure(format!("{operation} gave {error}")).into());
+            }
+            result => result,
         }
-        .into());
+    } else {
+        command.output()
+    }
+    .context("Run Git")?;
+    if !output.status.success() {
+        return Err(failure(String::from_utf8_lossy(&output.stderr).trim().into()).into());
     }
     Ok(output.stdout)
 }
