@@ -161,7 +161,7 @@ fn commit_count(settings: &Settings, range: &str) -> Result<usize> {
 fn prepare_source_edit(settings: &Settings, progress: &dyn Fn(SourceEditStage)) -> Result<String> {
     let remote = validate_deploy_branch(settings)?;
     progress(SourceEditStage::Fetching);
-    git(&settings.source, &["fetch", "--", &remote])
+    fetch_deploy_branch(settings, &remote)
         .context("Fetch content before saving; source was not written")?;
     let clean = git(
         &settings.source,
@@ -169,18 +169,8 @@ fn prepare_source_edit(settings: &Settings, progress: &dyn Fn(SourceEditStage)) 
     )?
     .is_empty();
     if clean && commit_count(settings, "HEAD..@{upstream}")? != 0 {
-        git(
-            &settings.source,
-            &[
-                "pull",
-                "--ff-only",
-                "--no-rebase",
-                "--",
-                &remote,
-                &settings.deploy_branch,
-            ],
-        )
-        .context("Fast-forward content before saving; source was not written")?;
+        git(&settings.source, FAST_FORWARD)
+            .context("Fast-forward content before saving; source was not written")?;
     }
     Ok(remote)
 }
@@ -376,6 +366,13 @@ impl std::fmt::Display for GitFailure {
 }
 impl std::error::Error for GitFailure {}
 
+/// Generous for a slow connection or a credential prompt. Without it, one stalled connection stops
+/// every later scheduled sync without an alert.
+const NETWORK_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Follows a separate fetch. Stopping `git pull` at the limit would leave the fetch it started running.
+const FAST_FORWARD: &[&str] = &["merge", "--ff-only", "@{upstream}"];
+
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     git_command(root, args, None)
 }
@@ -390,13 +387,24 @@ fn git_command(root: &Path, args: &[&str], paths: Option<&[PathBuf]>) -> Result<
     if let Some(paths) = paths {
         command.arg("--").args(paths);
     }
-    let output = command.output().context("Run Git")?;
-    if !output.status.success() {
-        return Err(GitFailure {
-            operation: args.first().copied().unwrap_or("inspect").into(),
-            message: String::from_utf8_lossy(&output.stderr).trim().into(),
+    let operation = args.first().copied().unwrap_or("inspect");
+    let failure = |message: String| GitFailure {
+        operation: operation.into(),
+        message,
+    };
+    let output = if matches!(operation, "fetch" | "push") {
+        match crate::process::output_within(command, NETWORK_LIMIT) {
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(failure(format!("{operation} gave {error}")).into());
+            }
+            result => result,
         }
-        .into());
+    } else {
+        command.output()
+    }
+    .context("Run Git")?;
+    if !output.status.success() {
+        return Err(failure(String::from_utf8_lossy(&output.stderr).trim().into()).into());
     }
     Ok(output.stdout)
 }
@@ -556,8 +564,8 @@ fn sync_locked(
         }
     });
     let update_result = if deployment.is_ok() { update() } else { Ok(()) };
-    let result = deployment.and_then(|_| {
-        let plan = sync_inner(settings).map_err(|error| {
+    let result = deployment.and_then(|remote| {
+        let plan = sync_inner(settings, &remote).map_err(|error| {
             if desktop {
                 crate::tray::Problem::from_error("Sync outputs", &error).into()
             } else {
@@ -630,7 +638,7 @@ fn sync_locked(
     result
 }
 
-fn sync_inner(settings: &Settings) -> Result<Plan> {
+fn sync_inner(settings: &Settings, remote: &str) -> Result<Plan> {
     let status = git(
         &settings.source,
         &["status", "--porcelain=v1", "--untracked-files=all"],
@@ -642,8 +650,8 @@ fn sync_inner(settings: &Settings) -> Result<Plan> {
         )
         .into());
     }
-    git(&settings.source, &["rev-parse", "--verify", "@{upstream}"])?;
-    git(&settings.source, &["pull", "--ff-only", "--no-rebase"])?;
+    fetch_deploy_branch(settings, remote)?;
+    git(&settings.source, FAST_FORWARD)?;
     let outgoing = commit_count(settings, "@{upstream}..HEAD")?;
     if outgoing != 0 {
         return Err(crate::tray::Problem::message(
@@ -657,6 +665,15 @@ fn sync_inner(settings: &Settings) -> Result<Plan> {
     let plan = apply(settings)?;
     crate::project_work::check(settings, &plan.projects)?;
     Ok(plan)
+}
+
+/// Names both the remote and the branch. A bare `git fetch` can start another fetch for each remote,
+/// which would outlive the limit, and it succeeds with a stale tracking branch after the remote
+/// branch is renamed or deleted.
+fn fetch_deploy_branch(settings: &Settings, remote: &str) -> Result<()> {
+    let branch = format!("refs/heads/{}", settings.deploy_branch);
+    git(&settings.source, &["fetch", "--", remote, &branch])?;
+    Ok(())
 }
 
 fn validate_deploy_branch(settings: &Settings) -> Result<String> {

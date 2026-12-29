@@ -98,11 +98,12 @@ fn gopass_command() -> Result<Command> {
     Ok(crate::process::command("gopass"))
 }
 
-fn command_secret(mut command: Command, reference: &str) -> Result<String> {
-    command.stdin(std::process::Stdio::null());
-    let output = command
-        .output()
-        .with_context(|| format!("Resolve {reference}: could not start secret store"))?;
+/// Leaves time to answer an unlock prompt, which nobody does during a scheduled sync.
+const SECRET_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn command_secret(command: Command, reference: &str) -> Result<String> {
+    let output = crate::process::output_within(command, SECRET_LIMIT)
+        .with_context(|| format!("Resolve {reference}: could not run secret store"))?;
     // Never include stdout/stderr: a failing provider may include credential bytes there.
     ensure!(
         output.status.success(),
