@@ -3679,7 +3679,7 @@ dependencies = [
 
 [[package]]
 name = "ratatoskr-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3711,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "ratatoskr-desktop"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3746,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "ratatoskr-skill-sync"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "chrono",
