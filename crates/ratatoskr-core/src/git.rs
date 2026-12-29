@@ -169,18 +169,8 @@ fn prepare_source_edit(settings: &Settings, progress: &dyn Fn(SourceEditStage)) 
     )?
     .is_empty();
     if clean && commit_count(settings, "HEAD..@{upstream}")? != 0 {
-        git(
-            &settings.source,
-            &[
-                "pull",
-                "--ff-only",
-                "--no-rebase",
-                "--",
-                &remote,
-                &settings.deploy_branch,
-            ],
-        )
-        .context("Fast-forward content before saving; source was not written")?;
+        git(&settings.source, FAST_FORWARD)
+            .context("Fast-forward content before saving; source was not written")?;
     }
     Ok(remote)
 }
@@ -380,6 +370,9 @@ impl std::error::Error for GitFailure {}
 /// every later scheduled sync without an alert.
 const NETWORK_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Follows a separate fetch. Stopping `git pull` at the limit would leave the fetch it started running.
+const FAST_FORWARD: &[&str] = &["merge", "--ff-only", "@{upstream}"];
+
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     git_command(root, args, None)
 }
@@ -399,7 +392,7 @@ fn git_command(root: &Path, args: &[&str], paths: Option<&[PathBuf]>) -> Result<
         operation: operation.into(),
         message,
     };
-    let output = if matches!(operation, "fetch" | "pull" | "push") {
+    let output = if matches!(operation, "fetch" | "push") {
         match crate::process::output_within(command, NETWORK_LIMIT) {
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                 return Err(failure(format!("{operation} gave {error}")).into());
@@ -658,7 +651,8 @@ fn sync_inner(settings: &Settings) -> Result<Plan> {
         .into());
     }
     git(&settings.source, &["rev-parse", "--verify", "@{upstream}"])?;
-    git(&settings.source, &["pull", "--ff-only", "--no-rebase"])?;
+    git(&settings.source, &["fetch"])?;
+    git(&settings.source, FAST_FORWARD)?;
     let outgoing = commit_count(settings, "@{upstream}..HEAD")?;
     if outgoing != 0 {
         return Err(crate::tray::Problem::message(
