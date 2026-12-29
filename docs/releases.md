@@ -44,6 +44,14 @@ sync becomes stale. The local watchdog must distinguish an intentional **Quit**
 or disabled login startup from a crash; an external monitor needs an explicitly
 configured destination. Neither is installed by this change.
 
+## v0.4.2 release notes
+
+- **Ratatoskr now limits how long it waits for Git fetch and push, secret store commands and your configured alert command.** Git fetch and push stop after 5 minutes, secret store commands such as gopass and the macOS Keychain after 2, and a configured alert command after 10.
+- **Each sync fetches only the branch it deploys.** A renamed or deleted remote branch still fails the sync.
+- **A Pushover, ntfy or system notification that cannot be delivered no longer replaces the problem it reports.** You see the original problem and the delivery failure together. While the problem lasts, Ratatoskr keeps trying to deliver the original alert. On Windows, an undelivered recovery message no longer hides the overdue update reminder.
+- **The desktop app opens and shows the error when a skill has an invalid target selector or no `SKILL.md`,** instead of failing to load. This applies when no old Codex copy of that skill exists. A `skill.toml` that is not valid TOML can still stop it from loading.
+- Macs on v0.4.1 receive this update through the launchd helper, with automatic updates and Background sync enabled. Windows on v0.4.1 receives it through the running tray's supervised updater, with automatic updates enabled.
+
 ## v0.4.1 release notes
 
 - **Backspace at the start of a skill now leaves its YAML header intact.** Select All and Find and Replace also stay in the skill body. Switch to Markdown source to edit the header directly.
