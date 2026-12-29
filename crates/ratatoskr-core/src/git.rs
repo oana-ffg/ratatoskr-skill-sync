@@ -161,7 +161,7 @@ fn commit_count(settings: &Settings, range: &str) -> Result<usize> {
 fn prepare_source_edit(settings: &Settings, progress: &dyn Fn(SourceEditStage)) -> Result<String> {
     let remote = validate_deploy_branch(settings)?;
     progress(SourceEditStage::Fetching);
-    git(&settings.source, &["fetch", "--", &remote])
+    fetch_deploy_branch(settings, &remote)
         .context("Fetch content before saving; source was not written")?;
     let clean = git(
         &settings.source,
@@ -564,8 +564,8 @@ fn sync_locked(
         }
     });
     let update_result = if deployment.is_ok() { update() } else { Ok(()) };
-    let result = deployment.and_then(|_| {
-        let plan = sync_inner(settings).map_err(|error| {
+    let result = deployment.and_then(|remote| {
+        let plan = sync_inner(settings, &remote).map_err(|error| {
             if desktop {
                 crate::tray::Problem::from_error("Sync outputs", &error).into()
             } else {
@@ -638,7 +638,7 @@ fn sync_locked(
     result
 }
 
-fn sync_inner(settings: &Settings) -> Result<Plan> {
+fn sync_inner(settings: &Settings, remote: &str) -> Result<Plan> {
     let status = git(
         &settings.source,
         &["status", "--porcelain=v1", "--untracked-files=all"],
@@ -650,8 +650,7 @@ fn sync_inner(settings: &Settings) -> Result<Plan> {
         )
         .into());
     }
-    git(&settings.source, &["rev-parse", "--verify", "@{upstream}"])?;
-    git(&settings.source, &["fetch"])?;
+    fetch_deploy_branch(settings, remote)?;
     git(&settings.source, FAST_FORWARD)?;
     let outgoing = commit_count(settings, "@{upstream}..HEAD")?;
     if outgoing != 0 {
@@ -666,6 +665,15 @@ fn sync_inner(settings: &Settings) -> Result<Plan> {
     let plan = apply(settings)?;
     crate::project_work::check(settings, &plan.projects)?;
     Ok(plan)
+}
+
+/// Names both the remote and the branch. A bare `git fetch` can start another fetch for each remote,
+/// which would outlive the limit, and it succeeds with a stale tracking branch after the remote
+/// branch is renamed or deleted.
+fn fetch_deploy_branch(settings: &Settings, remote: &str) -> Result<()> {
+    let branch = format!("refs/heads/{}", settings.deploy_branch);
+    git(&settings.source, &["fetch", "--", remote, &branch])?;
+    Ok(())
 }
 
 fn validate_deploy_branch(settings: &Settings) -> Result<String> {

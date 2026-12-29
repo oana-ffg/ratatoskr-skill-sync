@@ -217,6 +217,17 @@ fn sync_refuses_wrong_branch_upstream_and_detached_head_before_fetch_or_apply() 
     f.settings.deploy_branch = "experiment".into();
     git(&f.settings.source, &["switch", "experiment"]);
     sync(&f.settings).unwrap();
+    // Only the deploy branch's remote is contacted, even when Git is set to fetch from all of them.
+    git(
+        &f.settings.source,
+        &["remote", "add", "gone", "../gone.git"],
+    );
+    git(&f.settings.source, &["config", "fetch.all", "true"]);
+    sync(&f.settings).unwrap();
+    // The last fetched content must not deploy once its remote branch no longer exists.
+    git(&remote, &["branch", "-m", "experiment", "renamed"]);
+    let error = format!("{:#}", sync(&f.settings).unwrap_err());
+    assert!(error.contains("experiment"), "{error}");
 }
 
 #[test]
