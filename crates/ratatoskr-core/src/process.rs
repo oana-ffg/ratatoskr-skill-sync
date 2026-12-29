@@ -24,21 +24,31 @@ pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 /// the terminal, which the system refuses to a background group.
 pub(crate) fn output_within(mut command: Command, limit: Duration) -> io::Result<Output> {
     let deadline = Instant::now() + limit;
+    #[cfg(windows)]
+    let job = Job::new()?;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     #[cfg(windows)]
-    let job = Job::containing(&mut child)?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let Some(status) = wait_until(&mut child, deadline)? else {
+    if let Err(error) = job.add(&mut child) {
+        stop(&mut child)?;
+        return Err(error);
+    }
+    let output = collect(&mut child, deadline, limit);
+    if output.is_err() {
         #[cfg(windows)]
         job.terminate()?;
         stop(&mut child)?;
-        return Err(timed_out(limit));
-    };
+    }
+    output
+}
+
+fn collect(child: &mut Child, deadline: Instant, limit: Duration) -> io::Result<Output> {
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let status = wait_until(child, deadline)?.ok_or_else(|| timed_out(limit))?;
     // A descendant can keep the pipes open after the command itself has exited.
     let read = |pipe: Receiver<io::Result<Vec<u8>>>| {
         pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -52,24 +62,31 @@ pub(crate) fn output_within(mut command: Command, limit: Duration) -> io::Result
 }
 
 /// `git.exe` on Windows is usually a launcher that starts the real Git, and stopping a process there
-/// leaves its children running. The job holds them all.
+/// leaves its children running. The job holds them all. Closing it after a success stops nothing, so a
+/// background process Git leaves behind on purpose keeps running.
 #[cfg(windows)]
 struct Job(std::os::windows::io::OwnedHandle);
 
 #[cfg(windows)]
 impl Job {
-    fn containing(child: &mut Child) -> io::Result<Self> {
-        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    fn new() -> io::Result<Self> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
         // SAFETY: a null name and null attributes ask for an unnamed job with default security.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: the handle was just created and has no other owner.
-        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
+    }
+
+    fn add(&self, child: &mut Child) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
         // SAFETY: both handles are open for the duration of the call.
-        let assigned = unsafe { AssignProcessToJobObject(handle, child.as_raw_handle()) };
+        let assigned =
+            unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle()) };
         // A command that has already finished cannot join a job, and needs no stopping.
         if assigned == 0 {
             let error = io::Error::last_os_error();
@@ -77,7 +94,7 @@ impl Job {
                 return Err(error);
             }
         }
-        Ok(job)
+        Ok(())
     }
 
     fn terminate(&self) -> io::Result<()> {
@@ -127,6 +144,9 @@ fn wait_until(
 }
 
 fn stop(child: &mut Child) -> io::Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
     // Git removes its lock files on SIGTERM. A lock left behind would block every later sync.
     #[cfg(unix)]
     {
@@ -178,16 +198,27 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_command_past_its_limit_takes_the_process_it_launched_with_it() {
+        assert_the_launched_process_is_stopped("cmd /C later.cmd");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_process_that_outlives_its_launcher_is_stopped_at_the_limit() {
+        assert_the_launched_process_is_stopped("start /b cmd /C later.cmd");
+    }
+
+    #[cfg(windows)]
+    fn assert_the_launched_process_is_stopped(launch: &str) {
         let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("later.cmd"),
+            "echo started > started\r\nping -n 6 127.0.0.1 > nul\r\necho late > late\r\n",
+        )
+        .unwrap();
         let mut launcher = command("cmd");
         launcher
             .current_dir(directory.path())
-            .args(["/C", "echo started > started & cmd /C later.cmd & exit 0"]);
-        std::fs::write(
-            directory.path().join("later.cmd"),
-            "ping -n 6 127.0.0.1 > nul\r\necho late > late\r\n",
-        )
-        .unwrap();
+            .args(["/C", &format!("{launch} & exit 0")]);
         let error = output_within(launcher, Duration::from_secs(2)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(directory.path().join("started").exists());
