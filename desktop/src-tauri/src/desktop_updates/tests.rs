@@ -606,6 +606,70 @@ fn manual_check_does_not_queue_automatic_installation_or_open_catch_up() {
     );
 }
 
+#[test]
+fn overdue_alert_after_failed_recovery_preserves_the_watchdog_problem() {
+    let temp = tempfile::tempdir().unwrap();
+    let (config, settings) = configured(&temp);
+    let mut context = UpdateContext::load(&config, &temp.path().join("app")).unwrap();
+    let ledger = settings
+        .state_dir
+        .join("test/desktop-update-notification.json");
+    std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    // A previous problem was reported, but its recovery could not be delivered.
+    std::fs::write(
+        &ledger,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1, "error": "old problem", "sent_at": 1, "delivered_error": "old problem"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Fail validation locally before opening a network connection.
+    context.workspace.as_mut().unwrap().alert = Some(core::AlertSettings::Ntfy {
+        url: "invalid".into(),
+        token: None,
+    });
+    assert!(context.report_outcome(None).is_err());
+    let recovery = core::job_status(&settings)
+        .unwrap()
+        .desktop_update_error
+        .unwrap();
+    assert!(recovery.starts_with("Operation recovered; alert delivery failed:"));
+    let watchdog = || {
+        Ok(AutomaticOutcome {
+            checked: false,
+            overdue: true,
+            available: false,
+            installed: false,
+        })
+    };
+    for _ in 0..2 {
+        assert!(crate::commands::report_automatic_result(&context, watchdog(), false).is_err());
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        assert_eq!(stored["error"], core::updates::DESKTOP_OVERDUE);
+        assert!(stored["delivery_failure"].is_string());
+        assert_eq!(stored["delivered_error"], "old problem");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn idle_tick(
+    context: &UpdateContext,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<AutomaticOutcome, String> {
+    let result = automatic_update_with::<()>(
+        context,
+        &mut None,
+        now,
+        false,
+        false,
+        |_| panic!("already attempted this slot"),
+        |_| unreachable!(),
+    );
+    crate::commands::report_automatic_result(context, result, false)
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn overdue_failing_checks_keep_specific_error_and_one_alert_per_24_hours() {
@@ -679,16 +743,7 @@ fn overdue_failing_checks_keep_specific_error_and_one_alert_per_24_hours() {
             .collect::<Vec<_>>()
     };
     let assert_idle = |time| {
-        automatic_update_with::<()>(
-            &context,
-            &mut None,
-            time,
-            false,
-            false,
-            |_| panic!("one check per slot"),
-            |_| unreachable!(),
-        )
-        .unwrap();
+        idle_tick(&context, time).unwrap();
         assert_eq!(
             core::job_status(&settings)
                 .unwrap()
@@ -748,16 +803,7 @@ fn overdue_is_visible_in_job_status_uses_alert_dedup_and_recovers_only_on_succes
         .record_attempt(&context.state_path, &settings.updates, now)
         .unwrap();
     for _ in 0..2 {
-        automatic_update_with::<()>(
-            &context,
-            &mut None,
-            now,
-            false,
-            false,
-            |_| panic!("already attempted"),
-            |_| unreachable!(),
-        )
-        .unwrap();
+        idle_tick(&context, now).unwrap();
         assert!(
             core::job_status(&settings)
                 .unwrap()
@@ -790,16 +836,8 @@ fn overdue_is_visible_in_job_status_uses_alert_dedup_and_recovers_only_on_succes
         .unwrap(),
     )
     .unwrap();
-    automatic_update_with::<()>(
-        &alerting,
-        &mut None,
-        now,
-        false,
-        false,
-        |_| unreachable!(),
-        |_| unreachable!(),
-    )
-    .expect("delivered overdue errors dedup even with an unavailable notifier");
+    idle_tick(&alerting, now)
+        .expect("delivered overdue errors dedup even with an unavailable notifier");
     // A failed/undelivered alert is immediately retryable.
     std::fs::write(
         &notification,
@@ -810,18 +848,7 @@ fn overdue_is_visible_in_job_status_uses_alert_dedup_and_recovers_only_on_succes
     )
     .unwrap();
     for _ in 0..2 {
-        assert!(
-            automatic_update_with::<()>(
-                &alerting,
-                &mut None,
-                now,
-                false,
-                false,
-                |_| unreachable!(),
-                |_| unreachable!()
-            )
-            .is_err()
-        );
+        assert!(idle_tick(&alerting, now).is_err());
     }
     assert!(
         core::job_status(&settings)

@@ -410,8 +410,11 @@ pub(super) fn enable_recorder(settings: &mut crate::Settings) -> std::path::Path
     path
 }
 pub(super) fn alert_count(path: &std::path::Path) -> usize {
+    alert_messages(path).len()
+}
+fn alert_messages(path: &std::path::Path) -> Vec<String> {
     if !path.exists() {
-        return 0;
+        return vec![];
     }
     let output = crate::process::command("git")
         .args(["config", "--file"])
@@ -420,7 +423,21 @@ pub(super) fn alert_count(path: &std::path::Path) -> usize {
         .output()
         .unwrap();
     assert!(output.status.success());
-    String::from_utf8(output.stdout).unwrap().lines().count()
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+/// Fails while resolving its credentials, before any network request.
+fn unavailable_alert() -> crate::AlertSettings {
+    let missing = || crate::SecretReference::Environment {
+        variable: "RATATOSKR_MISSING_ALERT_TEST".into(),
+    };
+    crate::AlertSettings::Pushover {
+        token: missing(),
+        user: missing(),
+    }
 }
 
 #[test]
@@ -510,4 +527,93 @@ fn bundled_helpers_clear_obsolete_errors_without_attempting_self_update() {
     )
     .unwrap();
     assert_eq!(alert_count(&alerts), 3);
+}
+
+#[test]
+fn a_broken_alert_route_neither_rewrites_the_problem_nor_loses_its_alerts() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = alert_settings(&temp);
+    let alerts = enable_recorder(&mut settings);
+    let mut unreachable = settings.clone();
+    unreachable.alert = Some(unavailable_alert());
+    let ledger = settings
+        .state_dir
+        .join("test/helper-update-notification.json");
+    let shown = || {
+        crate::job_status(&settings)
+            .unwrap()
+            .helper_update_error
+            .unwrap()
+    };
+    // Every later sync skips the daily check and only retries the alert.
+    let retries_change_nothing = |now| {
+        let error = shown();
+        // An old timestamp exposes even a rewrite within one filesystem clock tick.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let file = std::fs::File::options().write(true).open(&ledger).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        for _ in 0..3 {
+            assert!(helper_update_with(&unreachable, now, || unreachable!()).is_err());
+        }
+        assert_eq!(shown(), error);
+        assert_eq!(std::fs::metadata(&ledger).unwrap().modified().unwrap(), old);
+    };
+
+    let now = clock("2026-10-20T00:01:00+02:00");
+    assert!(helper_update_with(&unreachable, now, || anyhow::bail!("offline")).is_err());
+    assert!(
+        shown().starts_with("Helper update: offline; alert delivery failed: "),
+        "{}",
+        shown()
+    );
+    retries_change_nothing(now);
+    // Once alerts work again, the original problem is sent exactly once.
+    for _ in 0..2 {
+        helper_update_with(&settings, now, || unreachable!()).unwrap();
+    }
+    assert_eq!(shown(), "Helper update: offline");
+    assert_eq!(
+        alert_messages(&alerts),
+        ["Ratatoskr test: Helper update: offline"]
+    );
+
+    // An undelivered recovery stays a recovery instead of becoming a new problem.
+    let tomorrow = clock("2026-10-21T00:01:00+02:00");
+    assert!(helper_update_with(&unreachable, tomorrow, || Ok(())).is_err());
+    retries_change_nothing(tomorrow);
+    for _ in 0..2 {
+        helper_update_with(&settings, tomorrow, || unreachable!()).unwrap();
+    }
+    assert_eq!(
+        alert_messages(&alerts)[1..],
+        ["Ratatoskr test: operation recovered"]
+    );
+    assert!(
+        crate::job_status(&settings)
+            .unwrap()
+            .helper_update_error
+            .is_none()
+    );
+}
+
+#[test]
+fn an_obsolete_error_is_cleared_even_when_its_alert_never_arrived() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = alert_settings(&temp);
+    settings.alert = Some(unavailable_alert());
+    assert!(report_outcome(&settings, Some(BUNDLED_HELPER_ERROR), UpdateKind::Helper).is_err());
+    helper_update_for(
+        &settings,
+        false,
+        clock("2026-10-20T00:01:00+02:00"),
+        || unreachable!(),
+    )
+    .unwrap();
+    assert!(
+        crate::job_status(&settings)
+            .unwrap()
+            .helper_update_error
+            .is_none()
+    );
 }
