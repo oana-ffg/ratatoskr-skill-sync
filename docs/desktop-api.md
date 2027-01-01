@@ -127,7 +127,7 @@ Windows retains `desktop-update.json`, its native nightly clock and resident mon
 
 macOS `read_workspace().schedule_installed` exposes the existing installation record without invoking launchctl. Settings warns when automatic updates need Background sync; manual Check/Install remain available.
 
-Tray notification ledgers store stable problem identities separately from full messages. The shared, persisted problem-toast limit is one per 3600 seconds; repeated identities do not repeat after that interval. Recovery is delivered once for each notified problem that clears.
+Tray notification ledgers store stable problem identities separately from full messages. The shared, persisted problem-toast limit is one per 3600 seconds; repeated identities do not repeat after that interval. Recovery is delivered once for each notified problem that clears. Stuck-sync watchdog alerts use a separate 24-hour deduplicated ledger (`stuck-sync-notification.json`) independently of the hourly toast cap.
 
 ## macOS headless updates and interactive lifecycle
 

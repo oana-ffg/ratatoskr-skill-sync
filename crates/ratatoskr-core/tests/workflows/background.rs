@@ -293,7 +293,9 @@ fn tray_runs_record_success_conflicts_and_configuration_errors_in_existing_ledge
     git(source, &["push", "-u", "origin", "main"]);
     let config = f.root.join("config.toml");
     save(&config, &f.settings).unwrap();
-    let report = ratatoskr_core::recorded_sync(&config).unwrap().unwrap();
+    let report = ratatoskr_core::recorded_sync(&config, None, |_| Ok(()))
+        .unwrap()
+        .unwrap();
     assert_eq!(report.skills, 1);
     let status = ratatoskr_core::job_status(&f.settings).unwrap();
     assert!(status.last_run.as_ref().unwrap().finished_at.is_some());
@@ -304,7 +306,7 @@ fn tray_runs_record_success_conflicts_and_configuration_errors_in_existing_ledge
             .contains("sync.stdout.log")
     );
     fs::write(f.output().join("SKILL.md"), "Hand edit").unwrap();
-    assert!(ratatoskr_core::recorded_sync(&config).is_err());
+    assert!(ratatoskr_core::recorded_sync(&config, None, |_| Ok(())).is_err());
     let status = ratatoskr_core::job_status(&f.settings).unwrap();
     assert!(
         status
@@ -326,7 +328,7 @@ fn tray_runs_record_success_conflicts_and_configuration_errors_in_existing_ledge
         "Hand edit"
     );
     fs::write(&config, "malformed = [").unwrap();
-    assert!(ratatoskr_core::recorded_sync(&config).is_err());
+    assert!(ratatoskr_core::recorded_sync(&config, None, |_| Ok(())).is_err());
     let bootstrap = config
         .with_file_name("config.toml.diagnostics")
         .join("startup");

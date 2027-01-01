@@ -72,6 +72,7 @@ fn tray_stuck_settings(settings: &Settings, has_fallback: bool) -> Settings {
     let mut adjusted = settings.clone();
     if has_fallback && matches!(adjusted.alert, Some(crate::AlertSettings::System)) {
         adjusted.alert = None;
+        adjusted.alert_command.clear();
     }
     adjusted
 }
@@ -230,11 +231,15 @@ pub(crate) fn clear_stuck_sync(
 }
 
 /// Clear any persisted stuck-sync alert from the tray when a guarded `load` unblocks cleanly but
-/// no sync runs (for example during startup or when background sync is paused).
+/// no sync runs (for example during startup or when background sync is paused). Does nothing while
+/// another sync holds `sync.lock`.
 pub fn clear_tray_stuck_sync(
     settings: &Settings,
     fallback_toast: impl Fn(&str) -> Result<()>,
 ) -> Result<()> {
+    let Some(_lock) = crate::config::try_operation_lock(settings, "sync.lock")? else {
+        return Ok(());
+    };
     let mut deliver = |message: &str| fallback_toast(message);
     clear_stuck_sync(settings, true, Some(&mut deliver))
 }
@@ -371,16 +376,11 @@ fn diagnostics(config: &Path) -> Result<Settings> {
     })
 }
 
-/// Direct core entry point for tray runs. Logs use owned file handles, never
-/// process-wide stdout redirection inside a multithreaded desktop application.
-/// None means the existing sync operation lock was busy; no run was started.
-pub fn recorded_sync(config: &Path) -> Result<Option<crate::Plan>> {
-    recorded_sync_with(config, STUCK_SYNC_LIMIT, None, None, crate::load)
-}
-
-/// Tray entry point that accepts an already-running stuck-sync watchdog (started before the tray's
-/// own `load`) and a native toast fallback for default installations with no configured alert route.
-pub fn recorded_sync_with_watchdog(
+/// Direct core entry point for tray runs. Logs use owned file handles, never process-wide stdout
+/// redirection inside a multithreaded desktop application. Accepts an optional already-running
+/// stuck-sync watchdog (started before the tray's own `load`) and a native toast fallback for
+/// default/System tray installations. None means `sync.lock` was busy; no run was started.
+pub fn recorded_sync(
     config: &Path,
     watchdog: Option<SyncWatchdog>,
     fallback_toast: impl Fn(&str) -> Result<()> + Send + Sync + 'static,
@@ -1183,5 +1183,55 @@ mod tests {
         );
         assert_eq!(toasts.lock().unwrap().len(), 4);
         assert!(toasts.lock().unwrap()[3].contains(STUCK_SYNC_MESSAGE));
+
+        // 5. `clear_tray_stuck_sync` respects `sync.lock` and routes System alerts to fallback
+        // without running any stale `alert_command`.
+        let mut system_settings = settings.clone();
+        system_settings.alert = Some(crate::AlertSettings::System);
+        system_settings.alert_command = vec!["ratatoskr-must-not-run".into()];
+        let adjusted = tray_stuck_settings(&system_settings, true);
+        assert!(adjusted.alert.is_none() && adjusted.alert_command.is_empty());
+
+        crate::notifications::outcome_for_with_fallback(
+            &adjusted,
+            Some(STUCK_SYNC_MESSAGE),
+            STUCK_SYNC_LEDGER,
+            Some(&mut |message: &str| {
+                toasts.lock().unwrap().push(message.to_owned());
+                Ok(())
+            }),
+        )
+        .unwrap();
+        let held_lock = crate::config::operation_lock(&system_settings, "sync.lock").unwrap();
+        clear_tray_stuck_sync(&system_settings, |message| {
+            toasts.lock().unwrap().push(message.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            system_settings
+                .state_dir
+                .join("test")
+                .join(STUCK_SYNC_LEDGER)
+                .exists(),
+            "clear_tray_stuck_sync must not clear while another sync holds sync.lock"
+        );
+        drop(held_lock);
+
+        let before = toasts.lock().unwrap().len();
+        clear_tray_stuck_sync(&system_settings, |message| {
+            toasts.lock().unwrap().push(message.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(toasts.lock().unwrap().len(), before + 1);
+        assert!(toasts.lock().unwrap().last().unwrap().contains("recovered"));
+        assert!(
+            !system_settings
+                .state_dir
+                .join("test")
+                .join(STUCK_SYNC_LEDGER)
+                .exists()
+        );
     }
 }
