@@ -517,11 +517,23 @@ fn should_watch_sync(status: Option<&Status>, manual_pending: bool) -> bool {
     manual_pending || status.is_none_or(|state| !state.paused && state.migration_error.is_none())
 }
 
-/// Back off when `config.toml` does not exist yet so the tray waits `IDLE_CHECK` between checks
-/// instead of waking every second on an initial `next_sync` or pending request flags.
-fn defer_missing_config(
+/// Whether the background loop should run a pass now rather than waiting another second.
+fn should_run_pass(
+    now: Instant,
+    next_check: Instant,
+    sync_due: bool,
+    manual_pending: bool,
+    migrate_pending: bool,
+) -> bool {
+    sync_due || now >= next_check || manual_pending || migrate_pending
+}
+
+/// Back off to `IDLE_CHECK` and clear pending requests so missing config or pre-sync
+/// setup failures (such as unreadable tray preferences) do not wake the loop every second.
+fn defer_until_idle_check(
     now: Instant,
     next_sync: &mut Instant,
+    next_check: &mut Instant,
     sync_requested: &AtomicBool,
     migrate_requested: &AtomicBool,
 ) {
@@ -531,6 +543,35 @@ fn defer_missing_config(
     if *next_sync < backoff {
         *next_sync = backoff;
     }
+    if *next_check < backoff {
+        *next_check = backoff;
+    }
+}
+
+/// Restore persisted tray state the first time a configuration path is loaded cleanly,
+/// arming startup migration only once restoration succeeds.
+fn restore_unseen_config(
+    config: &std::path::Path,
+    config_seen: &mut Option<std::path::PathBuf>,
+    settings: &core::Settings,
+    status: &Mutex<Status>,
+    preferences_lock: &Mutex<()>,
+    migrate_requested: &AtomicBool,
+) -> Result<()> {
+    if config_seen.as_ref().is_some_and(|seen| seen == config) {
+        return Ok(());
+    }
+    let _preferences = preferences_lock
+        .lock()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let saved = restored_status(settings)?;
+    status
+        .lock()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        .restore(saved);
+    *config_seen = Some(config.to_path_buf());
+    migrate_requested.store(true, Ordering::Release);
+    Ok(())
 }
 
 /// Decide whether a failed `load(&config)` should record a failed background sync, consuming
@@ -569,23 +610,27 @@ fn run_loop(app: &tauri::AppHandle) {
         // A status that cannot be read counts as due, so the work below reports the error.
         let sync_due = now >= next_sync && active_sync;
         let manual_pending = runtime.sync_requested.load(Ordering::Acquire);
-        if !sync_due
-            && now < next_check
-            && !manual_pending
-            && !runtime.migrate_requested.load(Ordering::Acquire)
-        {
+        if !should_run_pass(
+            now,
+            next_check,
+            sync_due,
+            manual_pending,
+            runtime.migrate_requested.load(Ordering::Acquire),
+        ) {
             std::thread::sleep(Duration::from_secs(1));
             continue;
         }
         next_check = now + IDLE_CHECK;
         let mut watchdog = None;
         let mut loaded_settings = None;
+        let mut defer_on_err = true;
         let result = (|| -> Result<()> {
             let config = core::default_config_path()?;
             if !config.try_exists()? {
-                defer_missing_config(
+                defer_until_idle_check(
                     Instant::now(),
                     &mut next_sync,
+                    &mut next_check,
                     &runtime.sync_requested,
                     &runtime.migrate_requested,
                 );
@@ -600,6 +645,7 @@ fn run_loop(app: &tauri::AppHandle) {
             let settings = match core::load(&config) {
                 Ok(settings) => settings,
                 Err(error) => {
+                    defer_on_err = false;
                     // Preserve the same malformed-config run ledger as normal background runs.
                     let alerted = watchdog.take().is_some_and(core::SyncWatchdog::finish);
                     let (record, manual) = should_record_failed_load(
@@ -609,6 +655,10 @@ fn run_loop(app: &tauri::AppHandle) {
                         &runtime.sync_requested,
                         &runtime.migrate_requested,
                     );
+                    let backoff = Instant::now() + IDLE_CHECK;
+                    if next_check < backoff {
+                        next_check = backoff;
+                    }
                     if record {
                         next_sync = Instant::now() + Duration::from_secs(60);
                         if core::recorded_sync(&config, None, show_stuck_toast)?.is_none() && manual
@@ -620,25 +670,21 @@ fn run_loop(app: &tauri::AppHandle) {
                 }
             };
             loaded_settings = Some(settings.clone());
-            if config_seen.as_ref() != Some(&config) {
-                runtime.migrate_requested.store(true, Ordering::Release);
-                let _preferences = runtime
-                    .preferences
-                    .lock()
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                let saved = restored_status(&settings)?;
-                runtime.change(|s| s.restore(saved))?;
-                config_seen = Some(config.clone());
-            }
+            restore_unseen_config(
+                &config,
+                &mut config_seen,
+                &settings,
+                &runtime.status,
+                &runtime.preferences,
+                &runtime.migrate_requested,
+            )?;
             if runtime.migrate_requested.swap(false, Ordering::AcqRel) {
                 let _preferences = runtime
                     .preferences
                     .lock()
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 let migration = migrate(app, &settings, &config);
-                if matches!(migration, Ok(true)) {
-                    runtime.sync_requested.store(true, Ordering::Release);
-                }
+                let migrated = matches!(migration, Ok(true));
                 runtime.change(|s| {
                     s.migration_error = migration
                         .err()
@@ -657,9 +703,13 @@ fn run_loop(app: &tauri::AppHandle) {
                     s.paused = preferences.paused;
                     s.interval_seconds = preferences.interval_seconds;
                 })?;
+                if migrated {
+                    runtime.sync_requested.store(true, Ordering::Release);
+                }
             }
             let state = runtime.status()?;
             let manual = runtime.sync_requested.swap(false, Ordering::AcqRel);
+            defer_on_err = false;
             if state.migration_error.is_none()
                 && (manual || (!state.paused && Instant::now() >= next_sync))
             {
@@ -711,6 +761,15 @@ fn run_loop(app: &tauri::AppHandle) {
             report(app, error);
         }
         if let Err(error) = result {
+            if defer_on_err {
+                defer_until_idle_check(
+                    Instant::now(),
+                    &mut next_sync,
+                    &mut next_check,
+                    &runtime.sync_requested,
+                    &runtime.migrate_requested,
+                );
+            }
             report(app, error);
         }
         let notify = (|| -> Result<()> {
@@ -935,17 +994,171 @@ mod tests {
     fn missing_config_backs_off_to_idle_check_and_clears_pending_requests() {
         let now = Instant::now();
         let mut next_sync = now;
+        let mut next_check = now;
         let requested = AtomicBool::new(true);
         let migrate_requested = AtomicBool::new(true);
-        defer_missing_config(now, &mut next_sync, &requested, &migrate_requested);
+        defer_until_idle_check(
+            now,
+            &mut next_sync,
+            &mut next_check,
+            &requested,
+            &migrate_requested,
+        );
         assert_eq!(next_sync, now + IDLE_CHECK);
+        assert_eq!(next_check, now + IDLE_CHECK);
         assert!(!requested.load(Ordering::Acquire));
         assert!(!migrate_requested.load(Ordering::Acquire));
 
         // A later scheduled sync further out than IDLE_CHECK is preserved.
         let later = now + Duration::from_secs(300);
         next_sync = later;
-        defer_missing_config(now, &mut next_sync, &requested, &migrate_requested);
+        defer_until_idle_check(
+            now,
+            &mut next_sync,
+            &mut next_check,
+            &requested,
+            &migrate_requested,
+        );
         assert_eq!(next_sync, later);
+        assert_eq!(next_check, now + IDLE_CHECK);
+    }
+
+    #[test]
+    fn corrupt_preferences_restore_backs_off_to_idle_check_and_recovers_when_fixed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let settings = core::Settings {
+            source: root.join("source"),
+            machine: "test".into(),
+            state_dir: root.join("state"),
+            ..Default::default()
+        };
+        std::fs::create_dir(&settings.source).unwrap();
+        let config = root.join("config.toml");
+        core::save(&config, &settings).unwrap();
+        let prefs_path = settings.state_dir.join("test/tray-preferences.json");
+        std::fs::create_dir_all(prefs_path.parent().unwrap()).unwrap();
+        std::fs::write(&prefs_path, "invalid").unwrap();
+
+        let status = Mutex::new(Status {
+            interval_seconds: 60,
+            ..Default::default()
+        });
+        let preferences_lock = Mutex::new(());
+        let sync_requested = AtomicBool::new(false);
+        let migrate_requested = AtomicBool::new(true);
+        let mut config_seen = None;
+        let start = Instant::now();
+        let mut next_sync = start;
+        let mut next_check = start;
+        let mut passes = 0;
+
+        for second in 0..120 {
+            let now = start + Duration::from_secs(second);
+            let current = status.lock().unwrap().clone();
+            let active_sync = should_watch_sync(Some(&current), false);
+            let sync_due = now >= next_sync && active_sync;
+            let manual_pending = sync_requested.load(Ordering::Acquire);
+            if !should_run_pass(
+                now,
+                next_check,
+                sync_due,
+                manual_pending,
+                migrate_requested.load(Ordering::Acquire),
+            ) {
+                continue;
+            }
+            next_check = now + IDLE_CHECK;
+            passes += 1;
+            assert!(
+                restore_unseen_config(
+                    &config,
+                    &mut config_seen,
+                    &settings,
+                    &status,
+                    &preferences_lock,
+                    &migrate_requested,
+                )
+                .is_err()
+            );
+            defer_until_idle_check(
+                now,
+                &mut next_sync,
+                &mut next_check,
+                &sync_requested,
+                &migrate_requested,
+            );
+            assert!(config_seen.is_none());
+            assert!(!migrate_requested.load(Ordering::Acquire));
+        }
+        assert_eq!(passes, 8);
+
+        // A manual Sync now during backoff wakes once, fails once, and backs off again.
+        let manual_at = start + Duration::from_secs(121);
+        sync_requested.store(true, Ordering::Release);
+        let current = status.lock().unwrap().clone();
+        assert!(should_run_pass(
+            manual_at,
+            next_check,
+            manual_at >= next_sync && should_watch_sync(Some(&current), false),
+            sync_requested.load(Ordering::Acquire),
+            migrate_requested.load(Ordering::Acquire),
+        ));
+        assert!(
+            restore_unseen_config(
+                &config,
+                &mut config_seen,
+                &settings,
+                &status,
+                &preferences_lock,
+                &migrate_requested,
+            )
+            .is_err()
+        );
+        defer_until_idle_check(
+            manual_at,
+            &mut next_sync,
+            &mut next_check,
+            &sync_requested,
+            &migrate_requested,
+        );
+        assert!(!sync_requested.load(Ordering::Acquire));
+        assert!(!should_run_pass(
+            manual_at + Duration::from_secs(1),
+            next_check,
+            manual_at + Duration::from_secs(1) >= next_sync,
+            sync_requested.load(Ordering::Acquire),
+            migrate_requested.load(Ordering::Acquire),
+        ));
+
+        // Repairing preferences lets the next idle pass restore state and arm migration.
+        TrayPreferences {
+            paused: true,
+            interval_seconds: 120,
+        }
+        .save(&settings)
+        .unwrap();
+        let fixed_at = manual_at + IDLE_CHECK;
+        assert!(should_run_pass(
+            fixed_at,
+            next_check,
+            fixed_at >= next_sync,
+            sync_requested.load(Ordering::Acquire),
+            migrate_requested.load(Ordering::Acquire),
+        ));
+        restore_unseen_config(
+            &config,
+            &mut config_seen,
+            &settings,
+            &status,
+            &preferences_lock,
+            &migrate_requested,
+        )
+        .unwrap();
+        assert_eq!(config_seen.as_deref(), Some(config.as_path()));
+        assert!(migrate_requested.load(Ordering::Acquire));
+        let restored = status.lock().unwrap();
+        assert!(restored.paused);
+        assert_eq!(restored.interval_seconds, 120);
     }
 }
