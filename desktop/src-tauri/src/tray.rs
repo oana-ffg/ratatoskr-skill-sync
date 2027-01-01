@@ -435,7 +435,14 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<()> {
         if !config.try_exists()? {
             return Ok(());
         }
+        let watchdog = core::watch_tray_sync(&config, stuck_toast_callback(app.handle()));
         let settings = core::load(&config)?;
+        if watchdog.is_some_and(core::SyncWatchdog::finish)
+            && let Err(error) =
+                core::clear_tray_stuck_sync(&settings, stuck_toast_callback(app.handle()))
+        {
+            report(app.handle(), error);
+        }
         let result = migrate(app.handle(), &settings, &config);
         let mut saved = restored_status(&settings)?;
         saved.migration_error = result
@@ -488,6 +495,42 @@ pub(crate) fn update_outcome(app: &tauri::AppHandle, error: Option<String>) -> R
     refresh(app)
 }
 
+fn stuck_toast_callback(
+    app: &tauri::AppHandle,
+) -> impl Fn(&str) -> Result<()> + Clone + Send + Sync + 'static {
+    let toast_app = app.clone();
+    move |message: &str| -> Result<()> {
+        toast_app
+            .notification()
+            .builder()
+            .title("Ratatoskr Skill Sync · Sync")
+            .body(message)
+            .show()
+            .context("Show Windows tray notification")?;
+        Ok(())
+    }
+}
+
+/// Guard `load(&config)` whenever background sync is active or a manual run is queued; skip it
+/// only when sync is paused or blocked by a migration error with no manual request.
+fn should_watch_sync(status: Option<&Status>, manual_pending: bool) -> bool {
+    manual_pending || status.is_none_or(|state| !state.paused && state.migration_error.is_none())
+}
+
+/// Decide whether a failed `load(&config)` should record a failed background sync, consuming a
+/// pending manual request once so broken configs do not retry every second.
+fn should_record_failed_load(
+    alerted: bool,
+    sync_due: bool,
+    status: Option<&Status>,
+    sync_requested: &AtomicBool,
+) -> (bool, bool) {
+    let manual = sync_requested.swap(false, Ordering::AcqRel);
+    let migration_clear = status.is_none_or(|state| state.migration_error.is_none());
+    let record = alerted || sync_due || (manual && migration_clear);
+    (record, manual)
+}
+
 /// How long a changed configuration or status can wait to be noticed. Requests and due syncs
 /// wake the loop within a second, and only they and this interval touch the disk.
 const IDLE_CHECK: Duration = Duration::from_secs(15);
@@ -503,36 +546,55 @@ fn run_loop(app: &tauri::AppHandle) {
             return;
         }
         let now = Instant::now();
+        let current_status = runtime.status().ok();
+        let active_sync = should_watch_sync(current_status.as_ref(), false);
         // A status that cannot be read counts as due, so the work below reports the error.
-        let sync_due = now >= next_sync
-            && runtime
-                .status()
-                .map_or(true, |s| !s.paused && s.migration_error.is_none());
+        let sync_due = now >= next_sync && active_sync;
+        let manual_pending = runtime.sync_requested.load(Ordering::Acquire);
         if !sync_due
             && now < next_check
-            && !runtime.sync_requested.load(Ordering::Acquire)
+            && !manual_pending
             && !runtime.migrate_requested.load(Ordering::Acquire)
         {
             std::thread::sleep(Duration::from_secs(1));
             continue;
         }
         next_check = now + IDLE_CHECK;
+        let mut watchdog = None;
+        let mut loaded_settings = None;
         let result = (|| -> Result<()> {
             let config = core::default_config_path()?;
             if !config.try_exists()? {
                 return Ok(());
             }
+            let show_stuck_toast = stuck_toast_callback(app);
+            watchdog = if should_watch_sync(current_status.as_ref(), manual_pending) {
+                core::watch_tray_sync(&config, show_stuck_toast.clone())
+            } else {
+                None
+            };
             let settings = match core::load(&config) {
                 Ok(settings) => settings,
                 Err(error) => {
                     // Preserve the same malformed-config run ledger as normal background runs.
-                    if Instant::now() >= next_sync {
+                    let alerted = watchdog.take().is_some_and(core::SyncWatchdog::finish);
+                    let (record, manual) = should_record_failed_load(
+                        alerted,
+                        sync_due,
+                        current_status.as_ref(),
+                        &runtime.sync_requested,
+                    );
+                    if record {
                         next_sync = Instant::now() + Duration::from_secs(60);
-                        core::recorded_sync(&config)?;
+                        if core::recorded_sync(&config, None, show_stuck_toast)?.is_none() && manual
+                        {
+                            runtime.sync_requested.store(true, Ordering::Release);
+                        }
                     }
                     return Err(error);
                 }
             };
+            loaded_settings = Some(settings.clone());
             if config_seen.as_ref() != Some(&config) {
                 runtime.migrate_requested.store(true, Ordering::Release);
                 let _preferences = runtime
@@ -579,7 +641,7 @@ fn run_loop(app: &tauri::AppHandle) {
                 let Some(_permit) = runtime.begin_run(manual)? else {
                     return Ok(());
                 };
-                let outcome = core::recorded_sync(&config);
+                let outcome = core::recorded_sync(&config, watchdog.take(), show_stuck_toast);
                 runtime.change(|s| s.running = false)?;
                 next_sync = Instant::now() + Duration::from_secs(state.interval_seconds.into());
                 match outcome {
@@ -616,6 +678,13 @@ fn run_loop(app: &tauri::AppHandle) {
             core::tray::record_problem(&settings, error)?;
             refresh(app)
         })();
+        if let Some(remaining) = watchdog.take()
+            && remaining.finish()
+            && let Some(settings) = &loaded_settings
+            && let Err(error) = core::clear_tray_stuck_sync(settings, stuck_toast_callback(app))
+        {
+            report(app, error);
+        }
         if let Err(error) = result {
             report(app, error);
         }
@@ -743,7 +812,7 @@ mod tests {
         std::fs::create_dir(&settings.source).unwrap();
         let config = root.join("config.toml");
         core::save(&config, &settings).unwrap();
-        assert!(core::recorded_sync(&config).is_err());
+        assert!(core::recorded_sync(&config, None, |_| Ok(())).is_err());
         TrayPreferences {
             paused: true,
             interval_seconds: 60,
@@ -770,6 +839,65 @@ mod tests {
         assert!(
             restored_status(&settings).is_err(),
             "Unreadable preferences must not select active defaults"
+        );
+    }
+
+    #[test]
+    fn watchdog_guards_active_idle_loads_and_manual_requests_but_not_paused_idle() {
+        let active = Status::default();
+        assert!(should_watch_sync(Some(&active), false));
+        assert!(should_watch_sync(None, false));
+
+        let paused = Status {
+            paused: true,
+            ..Default::default()
+        };
+        assert!(!should_watch_sync(Some(&paused), false));
+        assert!(should_watch_sync(Some(&paused), true));
+
+        let blocked = Status {
+            migration_error: Some(Problem::message("Task migration", "denied")),
+            ..Default::default()
+        };
+        assert!(!should_watch_sync(Some(&blocked), false));
+        assert!(should_watch_sync(Some(&blocked), true));
+    }
+
+    #[test]
+    fn failed_load_consumes_manual_request_once_and_respects_pause_and_migration() {
+        let requested = AtomicBool::new(true);
+        let paused = Status {
+            paused: true,
+            ..Default::default()
+        };
+        // First failed pass records the manual attempt and consumes the request.
+        assert_eq!(
+            should_record_failed_load(false, false, Some(&paused), &requested),
+            (true, true)
+        );
+        assert!(!requested.load(Ordering::Acquire));
+        // Consecutive failed pass does not spin or record again while paused.
+        assert_eq!(
+            should_record_failed_load(false, false, Some(&paused), &requested),
+            (false, false)
+        );
+
+        // Migration-blocked manual request is consumed without recording a sync run.
+        let blocked = Status {
+            migration_error: Some(Problem::message("Task migration", "denied")),
+            ..Default::default()
+        };
+        requested.store(true, Ordering::Release);
+        assert_eq!(
+            should_record_failed_load(false, false, Some(&blocked), &requested),
+            (false, true)
+        );
+        assert!(!requested.load(Ordering::Acquire));
+
+        // Watchdog alert still records even when paused and no manual request is set.
+        assert_eq!(
+            should_record_failed_load(true, false, Some(&paused), &requested),
+            (true, false)
         );
     }
 }

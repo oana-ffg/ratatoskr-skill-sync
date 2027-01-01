@@ -517,31 +517,76 @@ pub fn remove_project(config_path: &Path, root: &Path) -> Result<()> {
 }
 
 pub fn sync(settings: &Settings) -> Result<Plan> {
-    sync_with_update(settings, || crate::updates::helper_update(settings))
+    sync_with_watchdog(settings, None)
 }
 
+pub(crate) fn sync_with_watchdog(
+    settings: &Settings,
+    watchdog: Option<crate::background::SyncWatchdog>,
+) -> Result<Plan> {
+    sync_with_update_and_watchdog(
+        settings,
+        || crate::updates::helper_update(settings),
+        watchdog,
+        crate::background::STUCK_SYNC_LIMIT,
+    )
+}
+
+#[cfg(test)]
 fn sync_with_update(settings: &Settings, update: impl FnOnce() -> Result<()>) -> Result<Plan> {
+    sync_with_update_and_watchdog(settings, update, None, crate::background::STUCK_SYNC_LIMIT)
+}
+
+fn sync_with_update_and_watchdog(
+    settings: &Settings,
+    update: impl FnOnce() -> Result<()>,
+    watchdog: Option<crate::background::SyncWatchdog>,
+    watchdog_limit: std::time::Duration,
+) -> Result<Plan> {
     settings.validate()?;
     let state = settings.state_dir.join(&settings.machine);
     fs::create_dir_all(&state)?;
     let _lock = crate::config::operation_lock(settings, "sync.lock")?;
-    sync_locked(settings, update, false)
+    sync_locked(settings, update, false, watchdog, watchdog_limit, None)
 }
 
 /// The desktop owns helper updates and native notifications itself.
+#[cfg(test)]
 pub(crate) fn sync_in_process(settings: &Settings) -> Result<Option<Plan>> {
+    sync_in_process_with_watchdog(settings, None, None)
+}
+
+pub(crate) fn sync_in_process_with_watchdog(
+    settings: &Settings,
+    watchdog: Option<crate::background::SyncWatchdog>,
+    stuck_fallback: Option<crate::notifications::FallbackAlert<'_>>,
+) -> Result<Option<Plan>> {
     settings.validate()?;
     let Some(_lock) = crate::config::try_operation_lock(settings, "sync.lock")? else {
         return Ok(None);
     };
-    sync_locked(settings, || Ok(()), true).map(Some)
+    sync_locked(
+        settings,
+        || Ok(()),
+        true,
+        watchdog,
+        crate::background::STUCK_SYNC_LIMIT,
+        stuck_fallback,
+    )
+    .map(Some)
 }
 
 fn sync_locked(
     settings: &Settings,
     update: impl FnOnce() -> Result<()>,
     desktop: bool,
+    watchdog: Option<crate::background::SyncWatchdog>,
+    watchdog_limit: std::time::Duration,
+    stuck_fallback: Option<crate::notifications::FallbackAlert<'_>>,
 ) -> Result<Plan> {
+    let watchdog = watchdog.unwrap_or_else(|| {
+        crate::background::SyncWatchdog::start(settings.clone(), watchdog_limit)
+    });
     let mut run = crate::jobs::start(settings)?;
     // Tray runs own and bound their log handles in `recorded_sync`.
     let log_rotation = if desktop {
@@ -584,7 +629,10 @@ fn sync_locked(
         }
         Ok(plan)
     });
+    watchdog.finish();
     let sync_error = result.as_ref().err().map(|e| format!("{e:#}"));
+    let stuck_cleanup =
+        crate::background::clear_stuck_sync(settings, sync_error.is_none(), stuck_fallback);
     let notification = if desktop && matches!(settings.alert, Some(crate::AlertSettings::System)) {
         let mut alerts = settings.clone();
         alerts.alert = None;
@@ -607,6 +655,9 @@ fn sync_locked(
     }
     if let Some(error) = sync_error {
         errors.push(format!("Sync failed: {error}"));
+    }
+    if let Err(error) = &stuck_cleanup {
+        errors.push(format!("Stuck-sync recovery alert failed: {error:#}"));
     }
     if let Err(error) = &notification {
         errors.push(format!("Sync alert delivery failed: {error:#}"));
@@ -906,5 +957,213 @@ mod tests {
                 .join("test/staging/codex/skills/test/SKILL.md")
                 .exists()
         );
+    }
+
+    #[test]
+    fn stuck_sync_alerts_once_while_blocked_and_recovers_when_it_finishes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let source = root.join("content");
+        let recorder = root.join("alerts.gitconfig");
+        fs::create_dir_all(source.join("machines")).unwrap();
+        fs::create_dir_all(source.join("skills/test")).unwrap();
+        fs::write(source.join("skills/test/skill.toml"), "").unwrap();
+        fs::write(
+            source.join("harnesses.toml"),
+            "[codex]\nskills_dir='skills'\nglobal_file='AGENTS.md'\n[codex.roots]\nmacos='{{af:home}}/.codex'\nwindows='{{af:home}}/.codex'\nlinux='{{af:home}}/.codex'\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("machines/test.toml"),
+            "os='macos'\nmode='staging'\nharnesses=['codex']\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("skills/test/SKILL.md"),
+            "---\nname: test\ndescription: Test sync\n---\nSynced content\n",
+        )
+        .unwrap();
+        let remote = root.join("remote.git");
+        fs::create_dir(&remote).unwrap();
+        git(&remote, &["init", "--bare", "-b", "main"]).unwrap();
+        git(&source, &["init", "-b", "main"]).unwrap();
+        git(&source, &["config", "user.name", "Ratatoskr tests"]).unwrap();
+        git(&source, &["config", "user.email", "tests@localhost"]).unwrap();
+        git(&source, &["config", "commit.gpgsign", "false"]).unwrap();
+        git(&source, &["add", "."]).unwrap();
+        git(&source, &["commit", "-m", "Content"]).unwrap();
+        git(&source, &["remote", "add", "origin", "../remote.git"]).unwrap();
+        git(&source, &["push", "-u", "origin", "main"]).unwrap();
+
+        let settings = Settings {
+            source,
+            machine: "test".into(),
+            state_dir: root.join("state"),
+            alert_command: vec![
+                "git".into(),
+                "config".into(),
+                "--file".into(),
+                recorder.to_string_lossy().into_owned(),
+                "--add".into(),
+                "alerts.message".into(),
+            ],
+            ..Default::default()
+        };
+        let alerts = || -> Vec<String> {
+            if !recorder.exists() {
+                return Vec::new();
+            }
+            let output = crate::process::command("git")
+                .args([
+                    "config",
+                    "--file",
+                    &recorder.to_string_lossy(),
+                    "--get-all",
+                    "alerts.message",
+                ])
+                .output()
+                .unwrap();
+            if !output.status.success() {
+                return Vec::new();
+            }
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        // A fast sync never fires the watchdog or rewrites an unchanged notification ledger.
+        sync_with_update_and_watchdog(
+            &settings,
+            || Ok(()),
+            None,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(alerts().is_empty());
+        assert!(
+            !settings
+                .state_dir
+                .join("test")
+                .join(crate::background::STUCK_SYNC_LEDGER)
+                .exists()
+        );
+        #[cfg(unix)]
+        let ledger_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(settings.state_dir.join("test/notification.json"))
+                .unwrap()
+                .ino()
+        };
+        sync_with_update_and_watchdog(
+            &settings,
+            || Ok(()),
+            None,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(alerts().is_empty());
+        assert!(
+            !settings
+                .state_dir
+                .join("test")
+                .join(crate::background::STUCK_SYNC_LEDGER)
+                .exists()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(settings.state_dir.join("test/notification.json"))
+                    .unwrap()
+                    .ino(),
+                ledger_ino
+            );
+        }
+
+        // A stuck sync alerts once while still blocked, deduplicates further ticks, and sends
+        // recovery once it unblocks and finishes cleanly.
+        sync_with_update_and_watchdog(
+            &settings,
+            || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline
+                    && (alerts().is_empty()
+                        || crate::job_status(&settings)
+                            .ok()
+                            .and_then(|s| s.current_error)
+                            .as_deref()
+                            != Some(crate::background::STUCK_SYNC_MESSAGE))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert_eq!(alerts().len(), 1, "expected stuck-sync alert while blocked");
+                assert_eq!(
+                    crate::job_status(&settings)
+                        .unwrap()
+                        .current_error
+                        .as_deref(),
+                    Some(crate::background::STUCK_SYNC_MESSAGE)
+                );
+                // Stay blocked past two more intervals to verify deduplication.
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                assert_eq!(alerts().len(), 1, "stuck-sync alert must deduplicate");
+                Ok(())
+            },
+            None,
+            std::time::Duration::from_millis(40),
+        )
+        .unwrap();
+
+        let messages = alerts();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages[0].contains(crate::background::STUCK_SYNC_MESSAGE),
+            "{messages:?}"
+        );
+        assert!(messages[1].contains("operation recovered"), "{messages:?}");
+        assert!(
+            crate::job_status(&settings)
+                .unwrap()
+                .current_error
+                .is_none()
+        );
+        let stuck_ledger = settings
+            .state_dir
+            .join("test")
+            .join(crate::background::STUCK_SYNC_LEDGER);
+        assert!(
+            !stuck_ledger.exists(),
+            "recovered stuck-sync ledger must be removed so later fast syncs take no extra lock"
+        );
+
+        // Post-recovery fast sync stays on the zero-write hot path and never recreates the ledger.
+        #[cfg(unix)]
+        let post_recovery_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(settings.state_dir.join("test/notification.json"))
+                .unwrap()
+                .ino()
+        };
+        sync_with_update_and_watchdog(
+            &settings,
+            || Ok(()),
+            None,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(!stuck_ledger.exists());
+        assert_eq!(alerts().len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(settings.state_dir.join("test/notification.json"))
+                    .unwrap()
+                    .ino(),
+                post_recovery_ino
+            );
+        }
     }
 }

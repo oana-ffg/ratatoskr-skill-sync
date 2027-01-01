@@ -157,10 +157,18 @@ pub fn job_status(settings: &Settings) -> Result<JobStatus> {
     } else {
         None
     };
+    let sync_error = crate::notifications::current_error(settings, "notification.json")?;
+    let stuck_error =
+        crate::notifications::current_error(settings, crate::background::STUCK_SYNC_LEDGER)?;
+    let current_error = match (stuck_error, sync_error) {
+        (Some(stuck), Some(sync)) => Some(format!("{stuck}; {sync}")),
+        (Some(stuck), None) => Some(stuck),
+        (None, sync) => sync,
+    };
     Ok(JobStatus {
         background_error: crate::tray::problem(settings)?.map(|problem| problem.message),
         last_run,
-        current_error: crate::notifications::current_error(settings, "notification.json")?,
+        current_error,
         helper_update_error: crate::notifications::current_error(
             settings,
             "helper-update-notification.json",

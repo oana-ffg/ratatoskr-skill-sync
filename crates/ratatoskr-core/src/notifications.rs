@@ -12,6 +12,7 @@ use std::{
 
 /// The slowest alert commands try a second channel after the first one times out.
 const ALERT_COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+const SYSTEM_ALERT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Default, Deserialize, Serialize)]
 struct State {
@@ -27,12 +28,91 @@ struct State {
     delivery_failure: Option<String>,
 }
 
+pub(crate) type FallbackAlert<'a> = &'a mut dyn FnMut(&str) -> Result<()>;
+
 pub(crate) fn outcome(settings: &Settings, error: Option<&str>) -> Result<()> {
     outcome_for(settings, error, "notification.json")
 }
 
 pub(crate) fn outcome_for(settings: &Settings, error: Option<&str>, filename: &str) -> Result<()> {
     update_for(settings, filename, |_| error.map(str::to_owned))
+}
+
+pub(crate) fn outcome_for_with_fallback(
+    settings: &Settings,
+    error: Option<&str>,
+    filename: &str,
+    fallback: Option<FallbackAlert<'_>>,
+) -> Result<()> {
+    update_for_with_fallback(settings, filename, |_| error.map(str::to_owned), fallback)
+}
+
+pub(crate) fn has_ledger(settings: &Settings, filename: &str) -> Result<bool> {
+    let path = settings.state_dir.join(&settings.machine).join(filename);
+    no_symlinks(&path)?;
+    Ok(path.try_exists()?)
+}
+
+pub(crate) fn has_pending_state(settings: &Settings, filename: &str) -> Result<bool> {
+    if !has_ledger(settings, filename)? {
+        return Ok(false);
+    }
+    let file = crate::config::state_lock(settings, &format!("{filename}.lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    let _guard = DeliveryGuard(file);
+    let path = settings.state_dir.join(&settings.machine).join(filename);
+    no_symlinks(&path)?;
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    let state: State = serde_json::from_slice(&fs::read(path)?)?;
+    Ok(state.error.is_some() || state.delivered_error.is_some())
+}
+
+/// Deliver recovery if a previous error was delivered on `filename`, then remove the ledger file
+/// under its lock so subsequent fast syncs do not acquire locks or read an empty ledger.
+pub(crate) fn recover_and_remove_with_fallback(
+    settings: &Settings,
+    filename: &str,
+    fallback: Option<FallbackAlert<'_>>,
+) -> Result<()> {
+    if !has_ledger(settings, filename)? {
+        return Ok(());
+    }
+    let file = crate::config::state_lock(settings, &format!("{filename}.lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    let _guard = DeliveryGuard(file);
+    let path = settings.state_dir.join(&settings.machine).join(filename);
+    no_symlinks(&path)?;
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    update_locked(settings, &path, |_| None, fallback)?;
+    if let Err(error) = fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Clear and remove a ledger without sending a recovery alert, used when a stuck sync finishes
+/// with a concrete error reported on the main sync ledger instead.
+pub(crate) fn clear_silently(settings: &Settings, filename: &str) -> Result<()> {
+    if !has_ledger(settings, filename)? {
+        return Ok(());
+    }
+    let file = crate::config::state_lock(settings, &format!("{filename}.lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    let _guard = DeliveryGuard(file);
+    let path = settings.state_dir.join(&settings.machine).join(filename);
+    no_symlinks(&path)?;
+    if let Err(error) = fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 /// Serialize read/decide/deliver across the desktop and helper. Atomic writes
@@ -42,13 +122,31 @@ pub(crate) fn update_for(
     filename: &str,
     decide: impl FnOnce(Option<&str>) -> Option<String>,
 ) -> Result<()> {
+    update_for_with_fallback(settings, filename, decide, None)
+}
+
+fn update_for_with_fallback(
+    settings: &Settings,
+    filename: &str,
+    decide: impl FnOnce(Option<&str>) -> Option<String>,
+    fallback: Option<FallbackAlert<'_>>,
+) -> Result<()> {
     let file = crate::config::state_lock(settings, &format!("{filename}.lock"))?;
     fs2::FileExt::lock_exclusive(&file)?;
     let _guard = DeliveryGuard(file);
     let path = settings.state_dir.join(&settings.machine).join(filename);
     no_symlinks(&path)?;
+    update_locked(settings, &path, decide, fallback)
+}
+
+fn update_locked(
+    settings: &Settings,
+    path: &Path,
+    decide: impl FnOnce(Option<&str>) -> Option<String>,
+    fallback: Option<FallbackAlert<'_>>,
+) -> Result<()> {
     let mut stored = if path.try_exists()? {
-        Some(fs::read(&path)?)
+        Some(fs::read(path)?)
     } else {
         None
     };
@@ -74,13 +172,15 @@ pub(crate) fn update_for(
         }
         None => state.delivered_error.is_some(),
     };
-    if state.error.as_deref() != error || !undelivered || settings.alert.is_none() {
+    let has_route =
+        settings.alert.is_some() || !settings.alert_command.is_empty() || fallback.is_some();
+    if state.error.as_deref() != error || !undelivered || !has_route {
         state.delivery_failure = None;
     }
     state.error = error.map(str::to_owned);
     // Every sync reaches this. Only a changed outcome may touch the disk.
-    store(&path, &state, &mut stored)?;
-    if !undelivered || (settings.alert.is_none() && settings.alert_command.is_empty()) {
+    store(path, &state, &mut stored)?;
+    if !undelivered || !has_route {
         return Ok(());
     }
     let message = error.map_or_else(
@@ -90,10 +190,10 @@ pub(crate) fn update_for(
     if let Some(alert) = &settings.alert {
         if let Err(failure) = alert.deliver(&message) {
             state.delivery_failure = Some(format!("{failure:#}"));
-            store(&path, &state, &mut stored)?;
+            store(path, &state, &mut stored)?;
             return Err(failure.context("Alert delivery failed"));
         }
-    } else {
+    } else if !settings.alert_command.is_empty() {
         let (program, args) = settings
             .alert_command
             .split_first()
@@ -107,11 +207,17 @@ pub(crate) fn update_for(
             "Alert delivery failed with {}",
             output.status
         );
+    } else if let Some(deliver) = fallback
+        && let Err(failure) = deliver(&message)
+    {
+        state.delivery_failure = Some(format!("{failure:#}"));
+        store(path, &state, &mut stored)?;
+        return Err(failure.context("Alert delivery failed"));
     }
     state.delivered_error = error.map(str::to_owned);
     state.delivery_failure = None;
     state.sent_at = now;
-    store(&path, &state, &mut stored)
+    store(path, &state, &mut stored)
 }
 
 fn store(path: &Path, state: &State, stored: &mut Option<Vec<u8>>) -> Result<()> {
@@ -367,14 +473,35 @@ impl AlertSettings {
                 request.send()?.error_for_status()?;
             }
             Self::System => {
-                #[cfg(target_os="macos")]
-                let result=crate::process::command("osascript").args(["-e","on run argv\ndisplay notification (item 1 of argv) with title \"Ratatoskr Skill Sync\"\nend run",message]).output()?;
+                #[cfg(target_os = "macos")]
+                let command = {
+                    let mut command = crate::process::command("osascript");
+                    command.args([
+                        "-e",
+                        "on run argv\ndisplay notification (item 1 of argv) with title \"Ratatoskr Skill Sync\"\nend run",
+                        message,
+                    ]);
+                    command
+                };
                 #[cfg(target_os = "linux")]
-                let result = crate::process::command("notify-send")
-                    .args(["Ratatoskr Skill Sync", message])
-                    .output()?;
-                #[cfg(target_os="windows")]
-                let result=crate::process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",r#"$ErrorActionPreference='Stop'; [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] > $null; $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; $xml.LoadXml('<toast><visual><binding template="ToastText02"><text id="1">Ratatoskr Skill Sync</text><text id="2"></text></binding></visual></toast>'); $xml.GetElementsByTagName('text').Item(1).InnerText=$env:RATATOSKR_ALERT_MESSAGE; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Ratatoskr Skill Sync').Show([Windows.UI.Notifications.ToastNotification]::new($xml))"#]).env("RATATOSKR_ALERT_MESSAGE",message).output()?;
+                let command = {
+                    let mut command = crate::process::command("notify-send");
+                    command.args(["Ratatoskr Skill Sync", message]);
+                    command
+                };
+                #[cfg(target_os = "windows")]
+                let command = {
+                    let mut command = crate::process::command("powershell.exe");
+                    command.args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        r#"$ErrorActionPreference='Stop'; [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] > $null; $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; $xml.LoadXml('<toast><visual><binding template="ToastText02"><text id="1">Ratatoskr Skill Sync</text><text id="2"></text></binding></visual></toast>'); $xml.GetElementsByTagName('text').Item(1).InnerText=$env:RATATOSKR_ALERT_MESSAGE; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Ratatoskr Skill Sync').Show([Windows.UI.Notifications.ToastNotification]::new($xml))"#
+                    ]).env("RATATOSKR_ALERT_MESSAGE", message);
+                    command
+                };
+                let result = crate::process::output_within(command, SYSTEM_ALERT_LIMIT)
+                    .context("Run system notification")?;
                 ensure!(
                     result.status.success(),
                     "System notification failed: {}",

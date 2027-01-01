@@ -1,7 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use ratatoskr_core as core;
-use ratatoskr_core::{Plan, add_project, apply, default_config_path, initialize, load, plan, sync};
+use ratatoskr_core::{
+    Plan, add_project, apply, default_config_path, initialize, load, plan, sync_config,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -736,11 +738,10 @@ fn run() -> Result<i32> {
             result?;
         }
         command => {
-            let settings = load(&path)?;
             let report = match command {
-                Action::Apply => apply(&settings)?,
-                Action::Sync => sync(&settings)?,
-                _ => plan(&settings)?,
+                Action::Sync => sync_config(&path)?,
+                Action::Apply => apply(&load(&path)?)?,
+                _ => plan(&load(&path)?)?,
             };
             // `changes` is the post-apply plan. The counts are the writes `apply` performed
             // under its lock, including when `--json` is set.

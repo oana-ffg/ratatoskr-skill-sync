@@ -113,7 +113,7 @@ Download the latest build from [Releases](https://github.com/oana-ffg/ratatoskr-
 | Windows x64 | `…-windows-x86_64-setup.exe` | `ratatoskr-windows-x86_64.exe` |
 
 > [!NOTE]
-> Ratatoskr is **pre-1.0**. Updates are cryptographically signed, but Apple notarization and Microsoft publisher signing are not configured yet, so macOS and Windows may warn the first time you open it. Start in staging and review the [verification record and remaining limits](docs/verification.md).
+> Ratatoskr is **pre-1.0**. Updates are cryptographically signed, and official macOS releases are signed with an Apple Developer ID and notarized. Microsoft publisher signing is not configured yet, so Windows may warn the first time you open it. Start in staging and review the [verification record and remaining limits](docs/verification.md).
 
 To build from source, see [Development](docs/development.md).
 
