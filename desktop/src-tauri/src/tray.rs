@@ -435,7 +435,12 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<()> {
         if !config.try_exists()? {
             return Ok(());
         }
+        let watchdog = core::watch_tray_sync(&config, stuck_toast_callback(app.handle()));
         let settings = core::load(&config)?;
+        let alerted = watchdog.is_some_and(core::SyncWatchdog::finish);
+        if alerted {
+            let _ = core::clear_tray_stuck_sync(&settings, stuck_toast_callback(app.handle()));
+        }
         let result = migrate(app.handle(), &settings, &config);
         let mut saved = restored_status(&settings)?;
         saved.migration_error = result
@@ -488,6 +493,22 @@ pub(crate) fn update_outcome(app: &tauri::AppHandle, error: Option<String>) -> R
     refresh(app)
 }
 
+fn stuck_toast_callback(
+    app: &tauri::AppHandle,
+) -> impl Fn(&str) -> Result<()> + Clone + Send + Sync + 'static {
+    let toast_app = app.clone();
+    move |message: &str| -> Result<()> {
+        toast_app
+            .notification()
+            .builder()
+            .title("Ratatoskr Skill Sync · Sync")
+            .body(message)
+            .show()
+            .context("Show Windows tray notification")?;
+        Ok(())
+    }
+}
+
 /// How long a changed configuration or status can wait to be noticed. Requests and due syncs
 /// wake the loop within a second, and only they and this interval touch the disk.
 const IDLE_CHECK: Duration = Duration::from_secs(15);
@@ -508,9 +529,10 @@ fn run_loop(app: &tauri::AppHandle) {
             && runtime
                 .status()
                 .map_or(true, |s| !s.paused && s.migration_error.is_none());
+        let manual_pending = runtime.sync_requested.load(Ordering::Acquire);
         if !sync_due
             && now < next_check
-            && !runtime.sync_requested.load(Ordering::Acquire)
+            && !manual_pending
             && !runtime.migrate_requested.load(Ordering::Acquire)
         {
             std::thread::sleep(Duration::from_secs(1));
@@ -522,18 +544,14 @@ fn run_loop(app: &tauri::AppHandle) {
             if !config.try_exists()? {
                 return Ok(());
             }
-            let toast_app = app.clone();
-            let show_stuck_toast = move |message: &str| -> Result<()> {
-                toast_app
-                    .notification()
-                    .builder()
-                    .title("Ratatoskr Skill Sync · Sync")
-                    .body(message)
-                    .show()
-                    .context("Show Windows tray notification")?;
-                Ok(())
+            let show_stuck_toast = stuck_toast_callback(app);
+            // Only arm the stuck-sync watchdog when a sync is actually due or requested, never
+            // during paused/idle status checks.
+            let mut watchdog = if sync_due || manual_pending {
+                core::watch_tray_sync(&config, show_stuck_toast.clone())
+            } else {
+                None
             };
-            let mut watchdog = core::watch_tray_sync(&config, show_stuck_toast.clone());
             let settings = match core::load(&config) {
                 Ok(settings) => settings,
                 Err(error) => {
@@ -624,6 +642,12 @@ fn run_loop(app: &tauri::AppHandle) {
                         runtime.change(|s| s.error = Some(Problem::from_error("Sync", &error)))?
                     }
                 }
+            }
+            if let Some(remaining) = watchdog.take()
+                && remaining.finish()
+            {
+                // `load` unblocked after firing, then sync was skipped (for example paused).
+                let _ = core::clear_tray_stuck_sync(&settings, stuck_toast_callback(app));
             }
             let state = runtime.status()?;
             let error = state.migration_error.as_ref().or(state.error.as_ref());

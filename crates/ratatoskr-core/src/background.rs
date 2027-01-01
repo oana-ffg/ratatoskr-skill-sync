@@ -27,21 +27,32 @@ pub(crate) const STUCK_SYNC_MESSAGE: &str =
 
 type SharedFallback = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
-fn append_stderr_log(settings: &Settings, line: &str) {
+fn open_bounded_log(directory: &Path, filename: &str) -> Result<fs::File> {
+    let path = directory.join(filename);
+    no_symlinks(&path)?;
+    if path.try_exists()? && fs::metadata(&path)?.len() > 262_144 {
+        let bytes = fs::read(&path)?;
+        crate::config::atomic_write(&path, &bytes[bytes.len().saturating_sub(65_536)..])?;
+    }
+    Ok(fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?)
+}
+
+/// Tray runs own `sync.stderr.log` directly (GUI builds on Windows have no stderr console).
+/// CLI runs rely on `eprintln!` alone so launchd's open `StandardErrorPath` descriptor is never
+/// replaced or duplicated.
+fn log_watchdog_error(settings: &Settings, tray_mode: bool, line: &str) {
+    if !tray_mode {
+        eprintln!("Ratatoskr: {line}");
+        return;
+    }
     let result = (|| -> Result<()> {
         let directory = settings.state_dir.join(&settings.machine);
         no_symlinks(&directory)?;
         fs::create_dir_all(&directory)?;
-        let path = directory.join("sync.stderr.log");
-        no_symlinks(&path)?;
-        if path.try_exists()? && fs::metadata(&path)?.len() > 262_144 {
-            let bytes = fs::read(&path)?;
-            crate::config::atomic_write(&path, &bytes[bytes.len().saturating_sub(65_536)..])?;
-        }
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let mut file = open_bounded_log(&directory, "sync.stderr.log")?;
         writeln!(
             file,
             "{} Ratatoskr: {line}",
@@ -52,9 +63,17 @@ fn append_stderr_log(settings: &Settings, line: &str) {
     })();
     if let Err(error) = result {
         eprintln!("Ratatoskr: {line} (and could not write sync.stderr.log: {error:#})");
-    } else {
-        eprintln!("Ratatoskr: {line}");
     }
+}
+
+/// In tray mode, route `AlertSettings::System` through the tray's native toast callback rather
+/// than spawning a separate PowerShell toast with a different application identity.
+fn tray_stuck_settings(settings: &Settings, has_fallback: bool) -> Settings {
+    let mut adjusted = settings.clone();
+    if has_fallback && matches!(adjusted.alert, Some(crate::AlertSettings::System)) {
+        adjusted.alert = None;
+    }
+    adjusted
 }
 
 /// Alerts on [`STUCK_SYNC_LEDGER`] if a sync blocks past the limit (for example on a macOS
@@ -62,6 +81,7 @@ fn append_stderr_log(settings: &Settings, line: &str) {
 /// Normal fast runs never write to disk or acquire notification locks.
 pub struct SyncWatchdog {
     settings: Settings,
+    tray_mode: bool,
     done: Arc<(Mutex<bool>, Condvar)>,
     fired: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -69,14 +89,20 @@ pub struct SyncWatchdog {
 
 impl SyncWatchdog {
     pub(crate) fn start(settings: Settings, limit: Duration) -> Self {
-        Self::start_with_fallback(settings, limit, None)
+        Self::start_with_fallback(settings, limit, false, None)
     }
 
     pub(crate) fn start_with_fallback(
         settings: Settings,
         limit: Duration,
+        tray_mode: bool,
         fallback: Option<SharedFallback>,
     ) -> Self {
+        let settings = if tray_mode {
+            tray_stuck_settings(&settings, fallback.is_some())
+        } else {
+            settings
+        };
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let fired = Arc::new(AtomicBool::new(false));
         let done_bg = Arc::clone(&done);
@@ -110,8 +136,9 @@ impl SyncWatchdog {
                             STUCK_SYNC_LEDGER,
                             route,
                         ) {
-                            append_stderr_log(
+                            log_watchdog_error(
                                 &thread_settings,
+                                tray_mode,
                                 &format!("stuck-sync alert failed: {error:#}"),
                             );
                         }
@@ -130,8 +157,9 @@ impl SyncWatchdog {
             }) {
             Ok(handle) => Some(handle),
             Err(error) => {
-                append_stderr_log(
+                log_watchdog_error(
                     &settings,
+                    tray_mode,
                     &format!("could not start stuck-sync watchdog: {error}"),
                 );
                 None
@@ -139,6 +167,7 @@ impl SyncWatchdog {
         };
         Self {
             settings,
+            tray_mode,
             done,
             fired,
             handle,
@@ -161,7 +190,11 @@ impl SyncWatchdog {
         if let Some(handle) = self.handle.take()
             && handle.join().is_err()
         {
-            append_stderr_log(&self.settings, "stuck-sync watchdog thread panicked");
+            log_watchdog_error(
+                &self.settings,
+                self.tray_mode,
+                "stuck-sync watchdog thread panicked",
+            );
         }
     }
 }
@@ -172,10 +205,10 @@ impl Drop for SyncWatchdog {
     }
 }
 
-/// Clear the persisted stuck-sync ledger once a sync completes. When the sync succeeded, sends a
-/// recovery alert if a stuck alert was previously delivered (even from an earlier killed process).
-/// When the sync failed with a concrete error, clears the ledger silently so the main sync ledger
-/// reports the actual error and a later hang can alert again.
+/// Clear and remove the persisted stuck-sync ledger once a sync completes. When the sync
+/// succeeded, sends a recovery alert if a stuck alert was previously delivered (even from an
+/// earlier killed process). When the sync failed with a concrete error, removes the ledger
+/// silently so the main sync ledger reports the actual error and a later hang can alert again.
 pub(crate) fn clear_stuck_sync(
     settings: &Settings,
     succeeded: bool,
@@ -185,10 +218,25 @@ pub(crate) fn clear_stuck_sync(
         return Ok(());
     }
     if succeeded {
-        crate::notifications::outcome_for_with_fallback(settings, None, STUCK_SYNC_LEDGER, fallback)
+        let adjusted = tray_stuck_settings(settings, fallback.is_some());
+        crate::notifications::recover_and_remove_with_fallback(
+            &adjusted,
+            STUCK_SYNC_LEDGER,
+            fallback,
+        )
     } else {
         crate::notifications::clear_silently(settings, STUCK_SYNC_LEDGER)
     }
+}
+
+/// Clear any persisted stuck-sync alert from the tray when a guarded `load` unblocks cleanly but
+/// no sync runs (for example during startup or when background sync is paused).
+pub fn clear_tray_stuck_sync(
+    settings: &Settings,
+    fallback_toast: impl Fn(&str) -> Result<()>,
+) -> Result<()> {
+    let mut deliver = |message: &str| fallback_toast(message);
+    clear_stuck_sync(settings, true, Some(&mut deliver))
 }
 
 /// Parse settings without touching `settings.source`, so callers can still reach the state
@@ -218,7 +266,7 @@ fn watchdog_settings(config: &Path) -> Option<Settings> {
 }
 
 /// Start a stuck-sync watchdog for the desktop tray before it calls `load(config)`.
-/// When no explicit alert route is configured, falls back to `fallback_toast`.
+/// When no explicit alert route is configured (or System is selected), uses `fallback_toast`.
 pub fn watch_tray_sync(
     config: &Path,
     fallback_toast: impl Fn(&str) -> Result<()> + Send + Sync + 'static,
@@ -227,6 +275,7 @@ pub fn watch_tray_sync(
     Some(SyncWatchdog::start_with_fallback(
         settings,
         STUCK_SYNC_LIMIT,
+        true,
         Some(Arc::new(fallback_toast)),
     ))
 }
@@ -257,13 +306,26 @@ fn sync_config_with(
         Err(error) => {
             let alerted = watchdog.is_some_and(SyncWatchdog::finish);
             if let Some(settings) = &pre_settings {
-                if let Err(clear_error) = clear_stuck_sync(settings, false, None) {
-                    append_stderr_log(
-                        settings,
-                        &format!("clear stuck-sync ledger failed: {clear_error:#}"),
-                    );
-                }
-                if alerted {
+                // Never disturb another active sync's stuck-sync ledger.
+                let lock = match crate::config::try_operation_lock(settings, "sync.lock") {
+                    Ok(Some(lock)) => lock,
+                    Ok(None) => return Err(error),
+                    Err(lock_error) => {
+                        return Err(error.context(format!(
+                            "Could not check sync.lock after load failure: {lock_error:#}"
+                        )));
+                    }
+                };
+                let has_stuck =
+                    match crate::notifications::has_pending_state(settings, STUCK_SYNC_LEDGER) {
+                        Ok(pending) => pending,
+                        Err(ledger_error) => {
+                            return Err(error.context(format!(
+                                "Could not inspect stuck-sync ledger: {ledger_error:#}"
+                            )));
+                        }
+                    };
+                if alerted || has_stuck {
                     let message = format!("Sync failed: {error:#}");
                     if let Err(notification) =
                         crate::notifications::outcome(settings, Some(&message))
@@ -272,7 +334,15 @@ fn sync_config_with(
                             error.context(format!("Sync alert delivery failed: {notification:#}"))
                         );
                     }
+                    if let Err(clear_error) = clear_stuck_sync(settings, false, None) {
+                        log_watchdog_error(
+                            settings,
+                            false,
+                            &format!("clear stuck-sync ledger failed: {clear_error:#}"),
+                        );
+                    }
                 }
+                drop(lock);
             }
             Err(error)
         }
@@ -335,24 +405,14 @@ fn recorded_sync_with(
     let directory = diagnostics.state_dir.join(&diagnostics.machine);
     no_symlinks(&directory)?;
     fs::create_dir_all(&directory)?;
-    let open = |filename: &str| -> Result<fs::File> {
-        let path = directory.join(filename);
-        no_symlinks(&path)?;
-        if path.try_exists()? && fs::metadata(&path)?.len() > 262_144 {
-            let bytes = fs::read(&path)?;
-            crate::config::atomic_write(&path, &bytes[bytes.len().saturating_sub(65_536)..])?;
-        }
-        Ok(fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?)
-    };
-    let mut stdout = open("sync.stdout.log").context("Open background output log")?;
-    let mut stderr = open("sync.stderr.log").context("Open background error log")?;
+    let mut stdout =
+        open_bounded_log(&directory, "sync.stdout.log").context("Open background output log")?;
+    let mut stderr =
+        open_bounded_log(&directory, "sync.stderr.log").context("Open background error log")?;
     let pre_settings = watchdog_settings(config);
     let watchdog = watchdog.or_else(|| {
         pre_settings.as_ref().map(|settings| {
-            SyncWatchdog::start_with_fallback(settings.clone(), limit, fallback.clone())
+            SyncWatchdog::start_with_fallback(settings.clone(), limit, true, fallback.clone())
         })
     });
     let result = (|| {
@@ -837,14 +897,13 @@ mod tests {
                 assert!(
                     wait_until(Duration::from_secs(5), || {
                         recorded_alerts(&recorder).len() == 1
+                            && crate::notifications::current_error(&settings, STUCK_SYNC_LEDGER)
+                                .ok()
+                                .flatten()
+                                .as_deref()
+                                == Some(STUCK_SYNC_MESSAGE)
                     }),
                     "stuck-sync watchdog should fire while load() is blocked"
-                );
-                assert_eq!(
-                    crate::notifications::current_error(&settings, STUCK_SYNC_LEDGER)
-                        .unwrap()
-                        .as_deref(),
-                    Some(STUCK_SYNC_MESSAGE)
                 );
                 anyhow::bail!("volume unavailable")
             },
@@ -860,15 +919,70 @@ mod tests {
             messages[1].contains("Sync failed: volume unavailable"),
             "{messages:?}"
         );
-        assert_eq!(
-            crate::notifications::current_error(&settings, STUCK_SYNC_LEDGER).unwrap(),
-            None
+        assert!(
+            !settings
+                .state_dir
+                .join("test")
+                .join(STUCK_SYNC_LEDGER)
+                .exists()
         );
         assert_eq!(
             crate::notifications::current_error(&settings, "notification.json")
                 .unwrap()
                 .as_deref(),
             Some("Sync failed: volume unavailable")
+        );
+
+        // Seed a delivered stuck ledger as a killed hung CLI run leaves it. While another sync
+        // holds sync.lock, a fast load failure must not erase it; once sync.lock is free, a fast
+        // load failure must report the replacement error before removing the stuck ledger.
+        crate::notifications::outcome_for(&settings, Some(STUCK_SYNC_MESSAGE), STUCK_SYNC_LEDGER)
+            .unwrap();
+        let active_lock = crate::config::operation_lock(&settings, "sync.lock").unwrap();
+        assert!(
+            sync_config_with(
+                &config,
+                Duration::from_secs(60),
+                |_| anyhow::bail!("still missing while another sync runs"),
+                |_, _| panic!("runner should not execute"),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            crate::notifications::current_error(&settings, STUCK_SYNC_LEDGER)
+                .unwrap()
+                .as_deref(),
+            Some(STUCK_SYNC_MESSAGE)
+        );
+        drop(active_lock);
+
+        assert!(
+            sync_config_with(
+                &config,
+                Duration::from_secs(60),
+                |_| anyhow::bail!("volume still missing after reboot"),
+                |_, _| panic!("runner should not execute"),
+            )
+            .is_err()
+        );
+        assert!(
+            !settings
+                .state_dir
+                .join("test")
+                .join(STUCK_SYNC_LEDGER)
+                .exists()
+        );
+        assert_eq!(
+            crate::notifications::current_error(&settings, "notification.json")
+                .unwrap()
+                .as_deref(),
+            Some("Sync failed: volume still missing after reboot")
+        );
+        assert!(
+            recorded_alerts(&recorder)
+                .last()
+                .unwrap()
+                .contains("Sync failed: volume still missing after reboot")
         );
     }
 
@@ -898,6 +1012,7 @@ mod tests {
         let watchdog = SyncWatchdog::start_with_fallback(
             settings.clone(),
             Duration::from_millis(40),
+            true,
             Some(fallback),
         );
         assert!(

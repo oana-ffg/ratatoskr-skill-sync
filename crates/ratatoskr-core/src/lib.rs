@@ -17,8 +17,9 @@ mod engine;
 mod git;
 mod jobs;
 pub use background::{
-    BackgroundNotifications, NotificationKind, SyncWatchdog, record_background_problem,
-    recorded_sync, recorded_sync_with_watchdog, sync_config, watch_tray_sync,
+    BackgroundNotifications, NotificationKind, SyncWatchdog, clear_tray_stuck_sync,
+    record_background_problem, recorded_sync, recorded_sync_with_watchdog, sync_config,
+    watch_tray_sync,
 };
 pub mod tray;
 #[cfg(windows)]

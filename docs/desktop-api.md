@@ -65,7 +65,7 @@ Analysis diagnoses parser errors, unknown active variables, malformed substituti
 
 ## Background work and login
 
-- `read_job_status()` returns `last_run` (start/completion Unix seconds and error), `current_error` from the sync dedup ledger, separate updater errors, and bounded logs/history. A missing completion is explicit. All errors are persisted even without a notifier, and failed notification deliveries remain retryable.
+- `read_job_status()` returns `last_run` (start/completion Unix seconds and error), `current_error` from the sync and stuck-sync dedup ledgers, separate updater errors, and bounded logs/history. A missing completion is explicit. All errors are persisted even without a notifier, and failed notification deliveries remain retryable.
 - The snapshot's `helper` is the executable bundled beside the desktop or an executable standalone helper found on absolute PATH entries; a missing helper is reported in `helper_error`.
 - `preview_schedule({seconds})` and `enable_schedule({seconds})` detect the helper themselves; clients cannot substitute another helper between preview and installation by submitting a path. `disable_schedule()` preserves existing schedule ownership checks.
 - On Windows, `login_enabled()` reads the Tauri autostart state. `set_login_enabled({enabled})` changes it explicitly and returns the verified state. Plugin registration never enables autostart by itself; default is off.

@@ -1088,7 +1088,14 @@ mod tests {
             &settings,
             || {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while std::time::Instant::now() < deadline && alerts().is_empty() {
+                while std::time::Instant::now() < deadline
+                    && (alerts().is_empty()
+                        || crate::job_status(&settings)
+                            .ok()
+                            .and_then(|s| s.current_error)
+                            .as_deref()
+                            != Some(crate::background::STUCK_SYNC_MESSAGE))
+                {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 assert_eq!(alerts().len(), 1, "expected stuck-sync alert while blocked");
@@ -1122,5 +1129,41 @@ mod tests {
                 .current_error
                 .is_none()
         );
+        let stuck_ledger = settings
+            .state_dir
+            .join("test")
+            .join(crate::background::STUCK_SYNC_LEDGER);
+        assert!(
+            !stuck_ledger.exists(),
+            "recovered stuck-sync ledger must be removed so later fast syncs take no extra lock"
+        );
+
+        // Post-recovery fast sync stays on the zero-write hot path and never recreates the ledger.
+        #[cfg(unix)]
+        let post_recovery_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(settings.state_dir.join("test/notification.json"))
+                .unwrap()
+                .ino()
+        };
+        sync_with_update_and_watchdog(
+            &settings,
+            || Ok(()),
+            None,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(!stuck_ledger.exists());
+        assert_eq!(alerts().len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(settings.state_dir.join("test/notification.json"))
+                    .unwrap()
+                    .ino(),
+                post_recovery_ino
+            );
+        }
     }
 }

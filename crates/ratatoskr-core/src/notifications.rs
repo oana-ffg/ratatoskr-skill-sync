@@ -53,8 +53,51 @@ pub(crate) fn has_ledger(settings: &Settings, filename: &str) -> Result<bool> {
     Ok(path.try_exists()?)
 }
 
-/// Clear a ledger without sending a recovery alert, used when a stuck sync finishes with a
-/// concrete error reported on the main sync ledger instead.
+pub(crate) fn has_pending_state(settings: &Settings, filename: &str) -> Result<bool> {
+    if !has_ledger(settings, filename)? {
+        return Ok(false);
+    }
+    let file = crate::config::state_lock(settings, &format!("{filename}.lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    let _guard = DeliveryGuard(file);
+    let path = settings.state_dir.join(&settings.machine).join(filename);
+    no_symlinks(&path)?;
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    let state: State = serde_json::from_slice(&fs::read(path)?)?;
+    Ok(state.error.is_some() || state.delivered_error.is_some())
+}
+
+/// Deliver recovery if a previous error was delivered on `filename`, then remove the ledger file
+/// under its lock so subsequent fast syncs do not acquire locks or read an empty ledger.
+pub(crate) fn recover_and_remove_with_fallback(
+    settings: &Settings,
+    filename: &str,
+    fallback: Option<FallbackAlert<'_>>,
+) -> Result<()> {
+    if !has_ledger(settings, filename)? {
+        return Ok(());
+    }
+    let file = crate::config::state_lock(settings, &format!("{filename}.lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    let _guard = DeliveryGuard(file);
+    let path = settings.state_dir.join(&settings.machine).join(filename);
+    no_symlinks(&path)?;
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    update_locked(settings, &path, |_| None, fallback)?;
+    if let Err(error) = fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Clear and remove a ledger without sending a recovery alert, used when a stuck sync finishes
+/// with a concrete error reported on the main sync ledger instead.
 pub(crate) fn clear_silently(settings: &Settings, filename: &str) -> Result<()> {
     if !has_ledger(settings, filename)? {
         return Ok(());
@@ -64,16 +107,12 @@ pub(crate) fn clear_silently(settings: &Settings, filename: &str) -> Result<()> 
     let _guard = DeliveryGuard(file);
     let path = settings.state_dir.join(&settings.machine).join(filename);
     no_symlinks(&path)?;
-    let mut stored = if path.try_exists()? {
-        Some(fs::read(&path)?)
-    } else {
-        None
-    };
-    let state = State {
-        version: 1,
-        ..State::default()
-    };
-    store(&path, &state, &mut stored)
+    if let Err(error) = fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 /// Serialize read/decide/deliver across the desktop and helper. Atomic writes
@@ -97,8 +136,17 @@ fn update_for_with_fallback(
     let _guard = DeliveryGuard(file);
     let path = settings.state_dir.join(&settings.machine).join(filename);
     no_symlinks(&path)?;
+    update_locked(settings, &path, decide, fallback)
+}
+
+fn update_locked(
+    settings: &Settings,
+    path: &Path,
+    decide: impl FnOnce(Option<&str>) -> Option<String>,
+    fallback: Option<FallbackAlert<'_>>,
+) -> Result<()> {
     let mut stored = if path.try_exists()? {
-        Some(fs::read(&path)?)
+        Some(fs::read(path)?)
     } else {
         None
     };
@@ -131,7 +179,7 @@ fn update_for_with_fallback(
     }
     state.error = error.map(str::to_owned);
     // Every sync reaches this. Only a changed outcome may touch the disk.
-    store(&path, &state, &mut stored)?;
+    store(path, &state, &mut stored)?;
     if !undelivered || !has_route {
         return Ok(());
     }
@@ -142,7 +190,7 @@ fn update_for_with_fallback(
     if let Some(alert) = &settings.alert {
         if let Err(failure) = alert.deliver(&message) {
             state.delivery_failure = Some(format!("{failure:#}"));
-            store(&path, &state, &mut stored)?;
+            store(path, &state, &mut stored)?;
             return Err(failure.context("Alert delivery failed"));
         }
     } else if !settings.alert_command.is_empty() {
@@ -163,13 +211,13 @@ fn update_for_with_fallback(
         && let Err(failure) = deliver(&message)
     {
         state.delivery_failure = Some(format!("{failure:#}"));
-        store(&path, &state, &mut stored)?;
+        store(path, &state, &mut stored)?;
         return Err(failure.context("Alert delivery failed"));
     }
     state.delivered_error = error.map(str::to_owned);
     state.delivery_failure = None;
     state.sent_at = now;
-    store(&path, &state, &mut stored)
+    store(path, &state, &mut stored)
 }
 
 fn store(path: &Path, state: &State, stored: &mut Option<Vec<u8>>) -> Result<()> {
