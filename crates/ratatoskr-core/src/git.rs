@@ -547,18 +547,19 @@ fn sync_with_update_and_watchdog(
     let state = settings.state_dir.join(&settings.machine);
     fs::create_dir_all(&state)?;
     let _lock = crate::config::operation_lock(settings, "sync.lock")?;
-    sync_locked(settings, update, false, watchdog, watchdog_limit)
+    sync_locked(settings, update, false, watchdog, watchdog_limit, None)
 }
 
 /// The desktop owns helper updates and native notifications itself.
 #[cfg(test)]
 pub(crate) fn sync_in_process(settings: &Settings) -> Result<Option<Plan>> {
-    sync_in_process_with_watchdog(settings, None)
+    sync_in_process_with_watchdog(settings, None, None)
 }
 
 pub(crate) fn sync_in_process_with_watchdog(
     settings: &Settings,
     watchdog: Option<crate::background::SyncWatchdog>,
+    stuck_fallback: Option<crate::notifications::FallbackAlert<'_>>,
 ) -> Result<Option<Plan>> {
     settings.validate()?;
     let Some(_lock) = crate::config::try_operation_lock(settings, "sync.lock")? else {
@@ -570,6 +571,7 @@ pub(crate) fn sync_in_process_with_watchdog(
         true,
         watchdog,
         crate::background::STUCK_SYNC_LIMIT,
+        stuck_fallback,
     )
     .map(Some)
 }
@@ -580,6 +582,7 @@ fn sync_locked(
     desktop: bool,
     watchdog: Option<crate::background::SyncWatchdog>,
     watchdog_limit: std::time::Duration,
+    stuck_fallback: Option<crate::notifications::FallbackAlert<'_>>,
 ) -> Result<Plan> {
     let watchdog = watchdog.unwrap_or_else(|| {
         crate::background::SyncWatchdog::start(settings.clone(), watchdog_limit)
@@ -626,12 +629,11 @@ fn sync_locked(
         }
         Ok(plan)
     });
-    let watchdog_fired = watchdog.finish();
+    watchdog.finish();
     let sync_error = result.as_ref().err().map(|e| format!("{e:#}"));
-    let notification = if desktop
-        && !watchdog_fired
-        && matches!(settings.alert, Some(crate::AlertSettings::System))
-    {
+    let stuck_cleanup =
+        crate::background::clear_stuck_sync(settings, sync_error.is_none(), stuck_fallback);
+    let notification = if desktop && matches!(settings.alert, Some(crate::AlertSettings::System)) {
         let mut alerts = settings.clone();
         alerts.alert = None;
         alerts.alert_command.clear();
@@ -653,6 +655,9 @@ fn sync_locked(
     }
     if let Some(error) = sync_error {
         errors.push(format!("Sync failed: {error}"));
+    }
+    if let Err(error) = &stuck_cleanup {
+        errors.push(format!("Stuck-sync recovery alert failed: {error:#}"));
     }
     if let Err(error) = &notification {
         errors.push(format!("Sync alert delivery failed: {error:#}"));
@@ -1037,6 +1042,13 @@ mod tests {
         )
         .unwrap();
         assert!(alerts().is_empty());
+        assert!(
+            !settings
+                .state_dir
+                .join("test")
+                .join(crate::background::STUCK_SYNC_LEDGER)
+                .exists()
+        );
         #[cfg(unix)]
         let ledger_ino = {
             use std::os::unix::fs::MetadataExt;
@@ -1052,6 +1064,13 @@ mod tests {
         )
         .unwrap();
         assert!(alerts().is_empty());
+        assert!(
+            !settings
+                .state_dir
+                .join("test")
+                .join(crate::background::STUCK_SYNC_LEDGER)
+                .exists()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;

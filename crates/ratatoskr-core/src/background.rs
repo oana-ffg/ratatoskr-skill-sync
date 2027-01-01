@@ -15,16 +15,53 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Separate deduplicated ledger for stuck-sync alerts so they never collide with `notification.json`
+/// or Windows tray toasts, and survive a killed or restarted process until a sync completes.
+pub(crate) const STUCK_SYNC_LEDGER: &str = "stuck-sync-notification.json";
+
 /// Generous above the 5-minute network Git limit and update checks so slow connections do not
 /// false-alarm, while a sync blocked on a local disk or OS permission prompt still alerts promptly.
 pub(crate) const STUCK_SYNC_LIMIT: Duration = Duration::from_secs(900);
 pub(crate) const STUCK_SYNC_MESSAGE: &str =
     "Sync is still running after 15 minutes and may be stuck";
 
-/// Alerts on the normal sync notification ledger if a sync blocks past the limit (for example on a
-/// macOS permission dialog or unresponsive external volume where no second scheduled tick starts).
+type SharedFallback = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
+fn append_stderr_log(settings: &Settings, line: &str) {
+    let result = (|| -> Result<()> {
+        let directory = settings.state_dir.join(&settings.machine);
+        no_symlinks(&directory)?;
+        fs::create_dir_all(&directory)?;
+        let path = directory.join("sync.stderr.log");
+        no_symlinks(&path)?;
+        if path.try_exists()? && fs::metadata(&path)?.len() > 262_144 {
+            let bytes = fs::read(&path)?;
+            crate::config::atomic_write(&path, &bytes[bytes.len().saturating_sub(65_536)..])?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        writeln!(
+            file,
+            "{} Ratatoskr: {line}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z")
+        )?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("Ratatoskr: {line} (and could not write sync.stderr.log: {error:#})");
+    } else {
+        eprintln!("Ratatoskr: {line}");
+    }
+}
+
+/// Alerts on [`STUCK_SYNC_LEDGER`] if a sync blocks past the limit (for example on a macOS
+/// permission dialog or unresponsive external volume where no second scheduled tick starts).
 /// Normal fast runs never write to disk or acquire notification locks.
-pub(crate) struct SyncWatchdog {
+pub struct SyncWatchdog {
+    settings: Settings,
     done: Arc<(Mutex<bool>, Condvar)>,
     fired: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -32,10 +69,19 @@ pub(crate) struct SyncWatchdog {
 
 impl SyncWatchdog {
     pub(crate) fn start(settings: Settings, limit: Duration) -> Self {
+        Self::start_with_fallback(settings, limit, None)
+    }
+
+    pub(crate) fn start_with_fallback(
+        settings: Settings,
+        limit: Duration,
+        fallback: Option<SharedFallback>,
+    ) -> Self {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let fired = Arc::new(AtomicBool::new(false));
         let done_bg = Arc::clone(&done);
         let fired_bg = Arc::clone(&fired);
+        let thread_settings = settings.clone();
         let handle = match std::thread::Builder::new()
             .name("ratatoskr-sync-watchdog".into())
             .spawn(move || {
@@ -50,10 +96,24 @@ impl SyncWatchdog {
                     if remaining.is_zero() {
                         drop(finished);
                         fired_bg.store(true, Ordering::Release);
-                        if let Err(error) =
-                            crate::notifications::outcome(&settings, Some(STUCK_SYNC_MESSAGE))
-                        {
-                            eprintln!("Ratatoskr: stuck-sync alert failed: {error:#}");
+                        let mut deliver = |message: &str| {
+                            fallback
+                                .as_ref()
+                                .map_or(Ok(()), |callback| callback(message))
+                        };
+                        let route = fallback
+                            .as_ref()
+                            .map(|_| &mut deliver as crate::notifications::FallbackAlert<'_>);
+                        if let Err(error) = crate::notifications::outcome_for_with_fallback(
+                            &thread_settings,
+                            Some(STUCK_SYNC_MESSAGE),
+                            STUCK_SYNC_LEDGER,
+                            route,
+                        ) {
+                            append_stderr_log(
+                                &thread_settings,
+                                &format!("stuck-sync alert failed: {error:#}"),
+                            );
                         }
                         finished = lock.lock().unwrap_or_else(|e| e.into_inner());
                         if *finished {
@@ -70,11 +130,15 @@ impl SyncWatchdog {
             }) {
             Ok(handle) => Some(handle),
             Err(error) => {
-                eprintln!("Ratatoskr: could not start stuck-sync watchdog: {error}");
+                append_stderr_log(
+                    &settings,
+                    &format!("could not start stuck-sync watchdog: {error}"),
+                );
                 None
             }
         };
         Self {
+            settings,
             done,
             fired,
             handle,
@@ -83,7 +147,7 @@ impl SyncWatchdog {
 
     /// Stop and join the watchdog before the caller records its final notification outcome.
     /// Returns whether the watchdog fired at least once during this run.
-    pub(crate) fn finish(mut self) -> bool {
+    pub fn finish(mut self) -> bool {
         self.stop();
         self.fired.load(Ordering::Acquire)
     }
@@ -94,8 +158,10 @@ impl SyncWatchdog {
         *finished = true;
         cvar.notify_all();
         drop(finished);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            append_stderr_log(&self.settings, "stuck-sync watchdog thread panicked");
         }
     }
 }
@@ -106,23 +172,63 @@ impl Drop for SyncWatchdog {
     }
 }
 
-/// Parse settings for the stuck-sync watchdog without touching `settings.source`, so a hang
-/// reading an external drive or triggering an OS permission dialog during `load` still alerts.
+/// Clear the persisted stuck-sync ledger once a sync completes. When the sync succeeded, sends a
+/// recovery alert if a stuck alert was previously delivered (even from an earlier killed process).
+/// When the sync failed with a concrete error, clears the ledger silently so the main sync ledger
+/// reports the actual error and a later hang can alert again.
+pub(crate) fn clear_stuck_sync(
+    settings: &Settings,
+    succeeded: bool,
+    fallback: Option<crate::notifications::FallbackAlert<'_>>,
+) -> Result<()> {
+    if !crate::notifications::has_ledger(settings, STUCK_SYNC_LEDGER)? {
+        return Ok(());
+    }
+    if succeeded {
+        crate::notifications::outcome_for_with_fallback(settings, None, STUCK_SYNC_LEDGER, fallback)
+    } else {
+        crate::notifications::clear_silently(settings, STUCK_SYNC_LEDGER)
+    }
+}
+
+/// Parse settings without touching `settings.source`, so callers can still reach the state
+/// directory and notification ledgers even when an external source drive is missing or blocked.
+fn parse_diagnostics_settings(config: &Path) -> Result<Settings> {
+    no_symlinks(config)?;
+    let settings: Settings = toml::from_str(&fs::read_to_string(config)?)?;
+    identifier(&settings.machine)?;
+    ensure!(
+        settings.state_dir.is_absolute(),
+        "State directory must be absolute"
+    );
+    no_symlinks(&settings.state_dir)?;
+    ensure!(
+        !crate::config::overlaps(&settings.source, &settings.state_dir),
+        "Source and state directories must not overlap"
+    );
+    Ok(settings)
+}
+
 fn watchdog_settings(config: &Path) -> Option<Settings> {
-    no_symlinks(config).ok()?;
-    let settings: Settings = toml::from_str(&fs::read_to_string(config).ok()?).ok()?;
-    identifier(&settings.machine).ok()?;
-    if !settings.state_dir.is_absolute() {
-        return None;
-    }
-    no_symlinks(&settings.state_dir).ok()?;
-    if crate::config::overlaps(&settings.source, &settings.state_dir) {
-        return None;
-    }
+    let settings = parse_diagnostics_settings(config).ok()?;
     if let Some(alert) = &settings.alert {
         alert.validate().ok()?;
     }
     Some(settings)
+}
+
+/// Start a stuck-sync watchdog for the desktop tray before it calls `load(config)`.
+/// When no explicit alert route is configured, falls back to `fallback_toast`.
+pub fn watch_tray_sync(
+    config: &Path,
+    fallback_toast: impl Fn(&str) -> Result<()> + Send + Sync + 'static,
+) -> Option<SyncWatchdog> {
+    let settings = watchdog_settings(config)?;
+    Some(SyncWatchdog::start_with_fallback(
+        settings,
+        STUCK_SYNC_LIMIT,
+        Some(Arc::new(fallback_toast)),
+    ))
 }
 
 /// Load configuration and run `sync`, starting the stuck-sync watchdog before `load` touches the
@@ -150,12 +256,22 @@ fn sync_config_with(
         Ok(settings) => runner(&settings, watchdog),
         Err(error) => {
             let alerted = watchdog.is_some_and(SyncWatchdog::finish);
-            if alerted && let Some(settings) = &pre_settings {
-                let message = format!("Sync failed: {error:#}");
-                if let Err(notification) = crate::notifications::outcome(settings, Some(&message)) {
-                    return Err(
-                        error.context(format!("Sync alert delivery failed: {notification:#}"))
+            if let Some(settings) = &pre_settings {
+                if let Err(clear_error) = clear_stuck_sync(settings, false, None) {
+                    append_stderr_log(
+                        settings,
+                        &format!("clear stuck-sync ledger failed: {clear_error:#}"),
                     );
+                }
+                if alerted {
+                    let message = format!("Sync failed: {error:#}");
+                    if let Err(notification) =
+                        crate::notifications::outcome(settings, Some(&message))
+                    {
+                        return Err(
+                            error.context(format!("Sync alert delivery failed: {notification:#}"))
+                        );
+                    }
                 }
             }
             Err(error)
@@ -171,21 +287,7 @@ fn diagnostics(config: &Path) -> Result<Settings> {
     no_symlinks(config)?;
     // Parsing separately lets a missing checkout/invalid update setting still
     // reach the existing job ledger. Never use an unvalidated path or machine ID.
-    let parsed = (|| -> Result<Settings> {
-        let settings: Settings = toml::from_str(&fs::read_to_string(config)?)?;
-        identifier(&settings.machine)?;
-        ensure!(
-            settings.state_dir.is_absolute(),
-            "State directory must be absolute"
-        );
-        no_symlinks(&settings.state_dir)?;
-        ensure!(
-            !crate::config::overlaps(&settings.source, &settings.state_dir),
-            "Source and state directories must not overlap"
-        );
-        Ok(settings)
-    })();
-    if let Ok(settings) = parsed {
+    if let Ok(settings) = parse_diagnostics_settings(config) {
         return Ok(settings);
     }
     // Malformed/unreadable configuration cannot tell us its state directory.
@@ -203,12 +305,30 @@ fn diagnostics(config: &Path) -> Result<Settings> {
 /// process-wide stdout redirection inside a multithreaded desktop application.
 /// None means the existing sync operation lock was busy; no run was started.
 pub fn recorded_sync(config: &Path) -> Result<Option<crate::Plan>> {
-    recorded_sync_with(config, STUCK_SYNC_LIMIT, crate::load)
+    recorded_sync_with(config, STUCK_SYNC_LIMIT, None, None, crate::load)
+}
+
+/// Tray entry point that accepts an already-running stuck-sync watchdog (started before the tray's
+/// own `load`) and a native toast fallback for default installations with no configured alert route.
+pub fn recorded_sync_with_watchdog(
+    config: &Path,
+    watchdog: Option<SyncWatchdog>,
+    fallback_toast: impl Fn(&str) -> Result<()> + Send + Sync + 'static,
+) -> Result<Option<crate::Plan>> {
+    recorded_sync_with(
+        config,
+        STUCK_SYNC_LIMIT,
+        watchdog,
+        Some(Arc::new(fallback_toast)),
+        crate::load,
+    )
 }
 
 fn recorded_sync_with(
     config: &Path,
     limit: Duration,
+    watchdog: Option<SyncWatchdog>,
+    fallback: Option<SharedFallback>,
     loader: impl FnOnce(&Path) -> Result<Settings>,
 ) -> Result<Option<crate::Plan>> {
     let diagnostics = diagnostics(config)?;
@@ -230,33 +350,45 @@ fn recorded_sync_with(
     let mut stdout = open("sync.stdout.log").context("Open background output log")?;
     let mut stderr = open("sync.stderr.log").context("Open background error log")?;
     let pre_settings = watchdog_settings(config);
-    let watchdog = pre_settings
-        .as_ref()
-        .map(|settings| SyncWatchdog::start(settings.clone(), limit));
+    let watchdog = watchdog.or_else(|| {
+        pre_settings.as_ref().map(|settings| {
+            SyncWatchdog::start_with_fallback(settings.clone(), limit, fallback.clone())
+        })
+    });
     let result = (|| {
         let settings = match loader(config) {
             Ok(settings) => settings,
             Err(error) => {
-                let alerted = watchdog.is_some_and(SyncWatchdog::finish);
+                let _ = watchdog.is_some_and(SyncWatchdog::finish);
                 let Some(_lock) = crate::config::try_operation_lock(&diagnostics, "sync.lock")?
                 else {
                     return Ok(None);
                 };
                 let mut run = jobs::start(&diagnostics)?;
                 let problem = crate::tray::Problem::from_error("Sync", &error);
-                if alerted
-                    && let Some(alert_settings) = &pre_settings
-                    && let Err(notification) =
-                        crate::notifications::outcome(alert_settings, Some(&problem.message))
+                if let Some(alert_settings) = &pre_settings
+                    && let Err(clear_error) = clear_stuck_sync(alert_settings, false, None)
                 {
-                    eprintln!("Ratatoskr: stuck-sync error update failed: {notification:#}");
+                    writeln!(
+                        stderr,
+                        "{} Ratatoskr: clear stuck-sync ledger failed: {clear_error:#}",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z")
+                    )?;
                 }
                 run.problem_identity = Some(problem.identity.clone());
                 jobs::finish(&diagnostics, run, Some(&problem.message))?;
                 return Err(problem.into());
             }
         };
-        crate::git::sync_in_process_with_watchdog(&settings, watchdog)
+        let mut deliver = |message: &str| {
+            fallback
+                .as_ref()
+                .map_or(Ok(()), |callback| callback(message))
+        };
+        let route = fallback
+            .as_ref()
+            .map(|_| &mut deliver as crate::notifications::FallbackAlert<'_>);
+        crate::git::sync_in_process_with_watchdog(&settings, watchdog, route)
     })();
     match &result {
         Ok(Some(plan)) => writeln!(stdout, "{}", serde_json::to_string(plan)?)?,
@@ -709,7 +841,7 @@ mod tests {
                     "stuck-sync watchdog should fire while load() is blocked"
                 );
                 assert_eq!(
-                    crate::notifications::current_error(&settings, "notification.json")
+                    crate::notifications::current_error(&settings, STUCK_SYNC_LEDGER)
                         .unwrap()
                         .as_deref(),
                     Some(STUCK_SYNC_MESSAGE)
@@ -729,6 +861,10 @@ mod tests {
             "{messages:?}"
         );
         assert_eq!(
+            crate::notifications::current_error(&settings, STUCK_SYNC_LEDGER).unwrap(),
+            None
+        );
+        assert_eq!(
             crate::notifications::current_error(&settings, "notification.json")
                 .unwrap()
                 .as_deref(),
@@ -740,48 +876,197 @@ mod tests {
     fn stuck_sync_watchdog_retries_after_failed_alert_delivery() {
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
-        let alert_dir = root.join("unavailable");
-        let recorder = alert_dir.join("alerts.gitconfig");
         let settings = Settings {
             source: root.join("source"),
             state_dir: root.join("state"),
             machine: "test".into(),
-            alert_command: vec![
-                "git".into(),
-                "config".into(),
-                "--file".into(),
-                recorder.to_string_lossy().into_owned(),
-                "--add".into(),
-                "alerts.message".into(),
-            ],
             ..Default::default()
         };
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let attempts_bg = Arc::clone(&attempts);
+        let delivered_bg = Arc::clone(&delivered);
+        let fallback: SharedFallback = Arc::new(move |message: &str| {
+            let attempt = attempts_bg.fetch_add(1, Ordering::AcqRel);
+            if attempt == 0 {
+                anyhow::bail!("temporary alert route failure");
+            }
+            delivered_bg.lock().unwrap().push(message.to_owned());
+            Ok(())
+        });
 
-        let watchdog = SyncWatchdog::start(settings.clone(), Duration::from_millis(40));
-        // First delivery fails because `alert_dir` does not exist yet, leaving the error recorded
-        // as undelivered in notification.json.
-        assert!(
-            wait_until(Duration::from_secs(5), || {
-                crate::notifications::current_error(&settings, "notification.json")
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(STUCK_SYNC_MESSAGE)
-            }),
-            "watchdog should record stuck-sync error even when first alert fails"
+        let watchdog = SyncWatchdog::start_with_fallback(
+            settings.clone(),
+            Duration::from_millis(40),
+            Some(fallback),
         );
-        assert!(recorded_alerts(&recorder).is_empty());
-
-        // Once delivery becomes possible, the next watchdog interval retries and delivers once.
-        fs::create_dir(&alert_dir).unwrap();
         assert!(
             wait_until(Duration::from_secs(5), || {
-                recorded_alerts(&recorder).len() == 1
+                delivered.lock().unwrap().len() == 1
             }),
-            "watchdog should retry and deliver once route recovers"
+            "watchdog should retry after first failure and deliver once"
         );
         std::thread::sleep(Duration::from_millis(100));
         assert!(watchdog.finish());
-        assert_eq!(recorded_alerts(&recorder).len(), 1);
+        assert_eq!(attempts.load(Ordering::Acquire), 2);
+        let sent = delivered.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains(STUCK_SYNC_MESSAGE), "{sent:?}");
+        let stderr_log =
+            fs::read_to_string(settings.state_dir.join("test/sync.stderr.log")).unwrap();
+        assert!(
+            stderr_log.contains("temporary alert route failure"),
+            "{stderr_log}"
+        );
+    }
+
+    #[test]
+    fn recorded_sync_alerts_during_blocked_load_and_handles_busy_lock_and_killed_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let source = root.join("content");
+        fs::create_dir_all(source.join("machines")).unwrap();
+        fs::create_dir_all(source.join("skills/test")).unwrap();
+        fs::write(source.join("skills/test/skill.toml"), "").unwrap();
+        fs::write(
+            source.join("harnesses.toml"),
+            "[codex]\nskills_dir='skills'\nglobal_file='AGENTS.md'\n[codex.roots]\nmacos='{{af:home}}/.codex'\nwindows='{{af:home}}/.codex'\nlinux='{{af:home}}/.codex'\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("machines/test.toml"),
+            "os='macos'\nmode='staging'\nharnesses=['codex']\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("skills/test/SKILL.md"),
+            "---\nname: test\ndescription: Test sync\n---\nSynced content\n",
+        )
+        .unwrap();
+        let remote = root.join("remote.git");
+        fs::create_dir(&remote).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let status = crate::process::command("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&remote, &["init", "--bare", "-b", "main"]);
+        run_git(&source, &["init", "-b", "main"]);
+        run_git(&source, &["config", "user.name", "Ratatoskr tests"]);
+        run_git(&source, &["config", "user.email", "tests@localhost"]);
+        run_git(&source, &["config", "commit.gpgsign", "false"]);
+        run_git(&source, &["add", "."]);
+        run_git(&source, &["commit", "-m", "Content"]);
+        run_git(&source, &["remote", "add", "origin", "../remote.git"]);
+        run_git(&source, &["push", "-u", "origin", "main"]);
+
+        // Default Windows tray settings: no explicit alert or alert_command, using native fallback.
+        let config = root.join("config.toml");
+        let settings = Settings {
+            source,
+            state_dir: root.join("state"),
+            machine: "test".into(),
+            ..Default::default()
+        };
+        crate::save(&config, &settings).unwrap();
+
+        let toasts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let make_fallback = |toasts: &Arc<Mutex<Vec<String>>>| -> SharedFallback {
+            let toasts = Arc::clone(toasts);
+            Arc::new(move |message: &str| {
+                toasts.lock().unwrap().push(message.to_owned());
+                Ok(())
+            })
+        };
+
+        // 1. Blocked load fires fallback toast, then load fails and clears stuck ledger silently.
+        assert!(
+            recorded_sync_with(
+                &config,
+                Duration::from_millis(40),
+                None,
+                Some(make_fallback(&toasts)),
+                |_| {
+                    assert!(wait_until(Duration::from_secs(5), || {
+                        toasts.lock().unwrap().len() == 1
+                    }));
+                    anyhow::bail!("source volume offline")
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(toasts.lock().unwrap().len(), 1);
+        assert!(toasts.lock().unwrap()[0].contains(STUCK_SYNC_MESSAGE));
+        assert_eq!(
+            crate::notifications::current_error(&settings, STUCK_SYNC_LEDGER).unwrap(),
+            None
+        );
+
+        // 2. Blocked load fires while sync.lock is held by another operation: returns Ok(None)
+        // and leaves the persisted stuck-sync ledger intact (simulating a killed hung run too).
+        let busy_lock = crate::config::operation_lock(&settings, "sync.lock").unwrap();
+        let outcome = recorded_sync_with(
+            &config,
+            Duration::from_millis(40),
+            None,
+            Some(make_fallback(&toasts)),
+            |_| {
+                assert!(wait_until(Duration::from_secs(5), || {
+                    toasts.lock().unwrap().len() == 2
+                }));
+                anyhow::bail!("blocked while busy")
+            },
+        )
+        .unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(
+            crate::notifications::current_error(&settings, STUCK_SYNC_LEDGER)
+                .unwrap()
+                .as_deref(),
+            Some(STUCK_SYNC_MESSAGE)
+        );
+        drop(busy_lock);
+
+        // 3. Next clean tray sync (with a fresh process / no in-memory watchdog_fired flag) reads
+        // the persisted stuck ledger, sends recovery, and clears delivered_error so a later hang
+        // within 24 hours alerts again instead of being suppressed.
+        let plan = recorded_sync_with(
+            &config,
+            Duration::from_secs(60),
+            None,
+            Some(make_fallback(&toasts)),
+            crate::load,
+        )
+        .unwrap();
+        assert!(plan.is_some());
+        assert_eq!(toasts.lock().unwrap().len(), 3);
+        assert!(toasts.lock().unwrap()[2].contains("operation recovered"));
+        assert_eq!(
+            crate::notifications::current_error(&settings, STUCK_SYNC_LEDGER).unwrap(),
+            None
+        );
+
+        // 4. A second hang immediately afterward alerts again (not suppressed for 24h).
+        assert!(
+            recorded_sync_with(
+                &config,
+                Duration::from_millis(40),
+                None,
+                Some(make_fallback(&toasts)),
+                |_| {
+                    assert!(wait_until(Duration::from_secs(5), || {
+                        toasts.lock().unwrap().len() == 4
+                    }));
+                    anyhow::bail!("hung a second time")
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(toasts.lock().unwrap().len(), 4);
+        assert!(toasts.lock().unwrap()[3].contains(STUCK_SYNC_MESSAGE));
     }
 }

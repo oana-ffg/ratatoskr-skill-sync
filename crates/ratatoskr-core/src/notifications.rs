@@ -28,6 +28,8 @@ struct State {
     delivery_failure: Option<String>,
 }
 
+pub(crate) type FallbackAlert<'a> = &'a mut dyn FnMut(&str) -> Result<()>;
+
 pub(crate) fn outcome(settings: &Settings, error: Option<&str>) -> Result<()> {
     outcome_for(settings, error, "notification.json")
 }
@@ -36,12 +38,59 @@ pub(crate) fn outcome_for(settings: &Settings, error: Option<&str>, filename: &s
     update_for(settings, filename, |_| error.map(str::to_owned))
 }
 
+pub(crate) fn outcome_for_with_fallback(
+    settings: &Settings,
+    error: Option<&str>,
+    filename: &str,
+    fallback: Option<FallbackAlert<'_>>,
+) -> Result<()> {
+    update_for_with_fallback(settings, filename, |_| error.map(str::to_owned), fallback)
+}
+
+pub(crate) fn has_ledger(settings: &Settings, filename: &str) -> Result<bool> {
+    let path = settings.state_dir.join(&settings.machine).join(filename);
+    no_symlinks(&path)?;
+    Ok(path.try_exists()?)
+}
+
+/// Clear a ledger without sending a recovery alert, used when a stuck sync finishes with a
+/// concrete error reported on the main sync ledger instead.
+pub(crate) fn clear_silently(settings: &Settings, filename: &str) -> Result<()> {
+    if !has_ledger(settings, filename)? {
+        return Ok(());
+    }
+    let file = crate::config::state_lock(settings, &format!("{filename}.lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    let _guard = DeliveryGuard(file);
+    let path = settings.state_dir.join(&settings.machine).join(filename);
+    no_symlinks(&path)?;
+    let mut stored = if path.try_exists()? {
+        Some(fs::read(&path)?)
+    } else {
+        None
+    };
+    let state = State {
+        version: 1,
+        ..State::default()
+    };
+    store(&path, &state, &mut stored)
+}
+
 /// Serialize read/decide/deliver across the desktop and helper. Atomic writes
 /// alone cannot prevent two processes from delivering the same transition.
 pub(crate) fn update_for(
     settings: &Settings,
     filename: &str,
     decide: impl FnOnce(Option<&str>) -> Option<String>,
+) -> Result<()> {
+    update_for_with_fallback(settings, filename, decide, None)
+}
+
+fn update_for_with_fallback(
+    settings: &Settings,
+    filename: &str,
+    decide: impl FnOnce(Option<&str>) -> Option<String>,
+    fallback: Option<FallbackAlert<'_>>,
 ) -> Result<()> {
     let file = crate::config::state_lock(settings, &format!("{filename}.lock"))?;
     fs2::FileExt::lock_exclusive(&file)?;
@@ -75,13 +124,15 @@ pub(crate) fn update_for(
         }
         None => state.delivered_error.is_some(),
     };
-    if state.error.as_deref() != error || !undelivered || settings.alert.is_none() {
+    let has_route =
+        settings.alert.is_some() || !settings.alert_command.is_empty() || fallback.is_some();
+    if state.error.as_deref() != error || !undelivered || !has_route {
         state.delivery_failure = None;
     }
     state.error = error.map(str::to_owned);
     // Every sync reaches this. Only a changed outcome may touch the disk.
     store(&path, &state, &mut stored)?;
-    if !undelivered || (settings.alert.is_none() && settings.alert_command.is_empty()) {
+    if !undelivered || !has_route {
         return Ok(());
     }
     let message = error.map_or_else(
@@ -94,7 +145,7 @@ pub(crate) fn update_for(
             store(&path, &state, &mut stored)?;
             return Err(failure.context("Alert delivery failed"));
         }
-    } else {
+    } else if !settings.alert_command.is_empty() {
         let (program, args) = settings
             .alert_command
             .split_first()
@@ -108,6 +159,12 @@ pub(crate) fn update_for(
             "Alert delivery failed with {}",
             output.status
         );
+    } else if let Some(deliver) = fallback
+        && let Err(failure) = deliver(&message)
+    {
+        state.delivery_failure = Some(format!("{failure:#}"));
+        store(&path, &state, &mut stored)?;
+        return Err(failure.context("Alert delivery failed"));
     }
     state.delivered_error = error.map(str::to_owned);
     state.delivery_failure = None;

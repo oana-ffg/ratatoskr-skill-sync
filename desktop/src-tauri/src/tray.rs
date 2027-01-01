@@ -522,13 +522,26 @@ fn run_loop(app: &tauri::AppHandle) {
             if !config.try_exists()? {
                 return Ok(());
             }
+            let toast_app = app.clone();
+            let show_stuck_toast = move |message: &str| -> Result<()> {
+                toast_app
+                    .notification()
+                    .builder()
+                    .title("Ratatoskr Skill Sync · Sync")
+                    .body(message)
+                    .show()
+                    .context("Show Windows tray notification")?;
+                Ok(())
+            };
+            let mut watchdog = core::watch_tray_sync(&config, show_stuck_toast.clone());
             let settings = match core::load(&config) {
                 Ok(settings) => settings,
                 Err(error) => {
                     // Preserve the same malformed-config run ledger as normal background runs.
-                    if Instant::now() >= next_sync {
+                    let alerted = watchdog.take().is_some_and(core::SyncWatchdog::finish);
+                    if alerted || Instant::now() >= next_sync {
                         next_sync = Instant::now() + Duration::from_secs(60);
-                        core::recorded_sync(&config)?;
+                        core::recorded_sync_with_watchdog(&config, None, show_stuck_toast)?;
                     }
                     return Err(error);
                 }
@@ -579,7 +592,8 @@ fn run_loop(app: &tauri::AppHandle) {
                 let Some(_permit) = runtime.begin_run(manual)? else {
                     return Ok(());
                 };
-                let outcome = core::recorded_sync(&config);
+                let outcome =
+                    core::recorded_sync_with_watchdog(&config, watchdog.take(), show_stuck_toast);
                 runtime.change(|s| s.running = false)?;
                 next_sync = Instant::now() + Duration::from_secs(state.interval_seconds.into());
                 match outcome {
