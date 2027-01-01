@@ -18,6 +18,7 @@ mod git;
 mod jobs;
 pub use background::{
     BackgroundNotifications, NotificationKind, record_background_problem, recorded_sync,
+    sync_config,
 };
 pub mod tray;
 #[cfg(windows)]

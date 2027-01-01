@@ -12,6 +12,7 @@ use std::{
 
 /// The slowest alert commands try a second channel after the first one times out.
 const ALERT_COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+const SYSTEM_ALERT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Default, Deserialize, Serialize)]
 struct State {
@@ -367,14 +368,35 @@ impl AlertSettings {
                 request.send()?.error_for_status()?;
             }
             Self::System => {
-                #[cfg(target_os="macos")]
-                let result=crate::process::command("osascript").args(["-e","on run argv\ndisplay notification (item 1 of argv) with title \"Ratatoskr Skill Sync\"\nend run",message]).output()?;
+                #[cfg(target_os = "macos")]
+                let command = {
+                    let mut command = crate::process::command("osascript");
+                    command.args([
+                        "-e",
+                        "on run argv\ndisplay notification (item 1 of argv) with title \"Ratatoskr Skill Sync\"\nend run",
+                        message,
+                    ]);
+                    command
+                };
                 #[cfg(target_os = "linux")]
-                let result = crate::process::command("notify-send")
-                    .args(["Ratatoskr Skill Sync", message])
-                    .output()?;
-                #[cfg(target_os="windows")]
-                let result=crate::process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",r#"$ErrorActionPreference='Stop'; [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] > $null; $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; $xml.LoadXml('<toast><visual><binding template="ToastText02"><text id="1">Ratatoskr Skill Sync</text><text id="2"></text></binding></visual></toast>'); $xml.GetElementsByTagName('text').Item(1).InnerText=$env:RATATOSKR_ALERT_MESSAGE; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Ratatoskr Skill Sync').Show([Windows.UI.Notifications.ToastNotification]::new($xml))"#]).env("RATATOSKR_ALERT_MESSAGE",message).output()?;
+                let command = {
+                    let mut command = crate::process::command("notify-send");
+                    command.args(["Ratatoskr Skill Sync", message]);
+                    command
+                };
+                #[cfg(target_os = "windows")]
+                let command = {
+                    let mut command = crate::process::command("powershell.exe");
+                    command.args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        r#"$ErrorActionPreference='Stop'; [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] > $null; $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; $xml.LoadXml('<toast><visual><binding template="ToastText02"><text id="1">Ratatoskr Skill Sync</text><text id="2"></text></binding></visual></toast>'); $xml.GetElementsByTagName('text').Item(1).InnerText=$env:RATATOSKR_ALERT_MESSAGE; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Ratatoskr Skill Sync').Show([Windows.UI.Notifications.ToastNotification]::new($xml))"#
+                    ]).env("RATATOSKR_ALERT_MESSAGE", message);
+                    command
+                };
+                let result = crate::process::output_within(command, SYSTEM_ALERT_LIMIT)
+                    .context("Run system notification")?;
                 ensure!(
                     result.status.success(),
                     "System notification failed: {}",
