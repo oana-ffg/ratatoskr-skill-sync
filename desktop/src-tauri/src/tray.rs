@@ -517,15 +517,17 @@ fn should_watch_sync(status: Option<&Status>, manual_pending: bool) -> bool {
     manual_pending || status.is_none_or(|state| !state.paused && state.migration_error.is_none())
 }
 
-/// Decide whether a failed `load(&config)` should record a failed background sync, consuming a
-/// pending manual request once so broken configs do not retry every second.
+/// Decide whether a failed `load(&config)` should record a failed background sync, consuming
+/// pending manual and migration requests once so broken configs do not retry every second.
 fn should_record_failed_load(
     alerted: bool,
     sync_due: bool,
     status: Option<&Status>,
     sync_requested: &AtomicBool,
+    migrate_requested: &AtomicBool,
 ) -> (bool, bool) {
     let manual = sync_requested.swap(false, Ordering::AcqRel);
+    migrate_requested.store(false, Ordering::Release);
     let migration_clear = status.is_none_or(|state| state.migration_error.is_none());
     let record = alerted || sync_due || (manual && migration_clear);
     (record, manual)
@@ -565,6 +567,7 @@ fn run_loop(app: &tauri::AppHandle) {
         let result = (|| -> Result<()> {
             let config = core::default_config_path()?;
             if !config.try_exists()? {
+                runtime.migrate_requested.store(false, Ordering::Release);
                 return Ok(());
             }
             let show_stuck_toast = stuck_toast_callback(app);
@@ -583,6 +586,7 @@ fn run_loop(app: &tauri::AppHandle) {
                         sync_due,
                         current_status.as_ref(),
                         &runtime.sync_requested,
+                        &runtime.migrate_requested,
                     );
                     if record {
                         next_sync = Instant::now() + Duration::from_secs(60);
@@ -864,21 +868,24 @@ mod tests {
     }
 
     #[test]
-    fn failed_load_consumes_manual_request_once_and_respects_pause_and_migration() {
+    fn failed_load_consumes_manual_and_migration_requests_once_and_respects_pause_and_migration() {
         let requested = AtomicBool::new(true);
+        let migrate_requested = AtomicBool::new(true);
         let paused = Status {
             paused: true,
             ..Default::default()
         };
-        // First failed pass records the manual attempt and consumes the request.
+        // First failed pass records the manual attempt and consumes both pending flags so a
+        // broken startup config backs off to IDLE_CHECK instead of reloading every second.
         assert_eq!(
-            should_record_failed_load(false, false, Some(&paused), &requested),
+            should_record_failed_load(false, false, Some(&paused), &requested, &migrate_requested,),
             (true, true)
         );
         assert!(!requested.load(Ordering::Acquire));
+        assert!(!migrate_requested.load(Ordering::Acquire));
         // Consecutive failed pass does not spin or record again while paused.
         assert_eq!(
-            should_record_failed_load(false, false, Some(&paused), &requested),
+            should_record_failed_load(false, false, Some(&paused), &requested, &migrate_requested,),
             (false, false)
         );
 
@@ -888,15 +895,17 @@ mod tests {
             ..Default::default()
         };
         requested.store(true, Ordering::Release);
+        migrate_requested.store(true, Ordering::Release);
         assert_eq!(
-            should_record_failed_load(false, false, Some(&blocked), &requested),
+            should_record_failed_load(false, false, Some(&blocked), &requested, &migrate_requested,),
             (false, true)
         );
         assert!(!requested.load(Ordering::Acquire));
+        assert!(!migrate_requested.load(Ordering::Acquire));
 
         // Watchdog alert still records even when paused and no manual request is set.
         assert_eq!(
-            should_record_failed_load(true, false, Some(&paused), &requested),
+            should_record_failed_load(true, false, Some(&paused), &requested, &migrate_requested),
             (true, false)
         );
     }

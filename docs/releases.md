@@ -44,6 +44,14 @@ sync becomes stale. The local watchdog must distinguish an intentional **Quit**
 or disabled login startup from a crash; an external monitor needs an explicitly
 configured destination. Neither is installed by this change.
 
+## v0.4.3 release notes
+
+- **Ratatoskr now alerts if a background sync stays stuck for over 15 minutes** (for example, waiting on a macOS permission prompt or an unresponsive external drive), even when no second scheduled run can start. Stuck alerts use a separate 24-hour deduplicated ledger, survive process restarts, and send recovery once a sync completes cleanly (or clear after the main sync ledger records a concrete failure).
+- **System notifications now have a 60-second timeout** so a hung OS notification command cannot stall the watchdog or sync.
+- **Fixed two Windows tray retry loops on broken or missing configurations:** a failed manual **Sync now** no longer records a failed run every second, and a pending startup migration check no longer reloads every second while configuration is broken or missing.
+- **Updated the README** to note that official macOS releases are Developer ID signed and Apple-notarized (Windows publisher signing remains unconfigured).
+- Macs on v0.4.2 receive this update through the launchd helper, with automatic updates and Background sync enabled. Windows on v0.4.2 receives it through the running tray's supervised updater, with automatic updates enabled.
+
 ## v0.4.2 release notes
 
 - **Ratatoskr now limits how long it waits for Git fetch and push, secret store commands and your configured alert command.** Git fetch and push stop after 5 minutes, secret store commands such as gopass and the macOS Keychain after 2, and a configured alert command after 10.
