@@ -517,6 +517,22 @@ fn should_watch_sync(status: Option<&Status>, manual_pending: bool) -> bool {
     manual_pending || status.is_none_or(|state| !state.paused && state.migration_error.is_none())
 }
 
+/// Back off when `config.toml` does not exist yet so the tray waits `IDLE_CHECK` between checks
+/// instead of waking every second on an initial `next_sync` or pending request flags.
+fn defer_missing_config(
+    now: Instant,
+    next_sync: &mut Instant,
+    sync_requested: &AtomicBool,
+    migrate_requested: &AtomicBool,
+) {
+    sync_requested.store(false, Ordering::Release);
+    migrate_requested.store(false, Ordering::Release);
+    let backoff = now + IDLE_CHECK;
+    if *next_sync < backoff {
+        *next_sync = backoff;
+    }
+}
+
 /// Decide whether a failed `load(&config)` should record a failed background sync, consuming
 /// pending manual and migration requests once so broken configs do not retry every second.
 fn should_record_failed_load(
@@ -567,7 +583,12 @@ fn run_loop(app: &tauri::AppHandle) {
         let result = (|| -> Result<()> {
             let config = core::default_config_path()?;
             if !config.try_exists()? {
-                runtime.migrate_requested.store(false, Ordering::Release);
+                defer_missing_config(
+                    Instant::now(),
+                    &mut next_sync,
+                    &runtime.sync_requested,
+                    &runtime.migrate_requested,
+                );
                 return Ok(());
             }
             let show_stuck_toast = stuck_toast_callback(app);
@@ -908,5 +929,23 @@ mod tests {
             should_record_failed_load(true, false, Some(&paused), &requested, &migrate_requested),
             (true, false)
         );
+    }
+
+    #[test]
+    fn missing_config_backs_off_to_idle_check_and_clears_pending_requests() {
+        let now = Instant::now();
+        let mut next_sync = now;
+        let requested = AtomicBool::new(true);
+        let migrate_requested = AtomicBool::new(true);
+        defer_missing_config(now, &mut next_sync, &requested, &migrate_requested);
+        assert_eq!(next_sync, now + IDLE_CHECK);
+        assert!(!requested.load(Ordering::Acquire));
+        assert!(!migrate_requested.load(Ordering::Acquire));
+
+        // A later scheduled sync further out than IDLE_CHECK is preserved.
+        let later = now + Duration::from_secs(300);
+        next_sync = later;
+        defer_missing_config(now, &mut next_sync, &requested, &migrate_requested);
+        assert_eq!(next_sync, later);
     }
 }
