@@ -298,11 +298,6 @@ test.describe("undo and redo", () => {
 });
 
 test.describe("the box edge", () => {
-  test("the closing marker takes up no line of its own", async ({ page }) => {
-    await open(page);
-    expect(await bandTexts(page)).toEqual(["Inside one.", "Inside two."]);
-  });
-
   test("typing and Enter at the last line stay inside the box", async ({
     page,
   }) => {

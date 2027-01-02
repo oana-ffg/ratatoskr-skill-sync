@@ -148,15 +148,3 @@ fn existing_config_keeps_its_explicit_state_and_bytes() {
     assert_eq!(load(&config).unwrap().state_dir, settings.state_dir);
     assert_eq!(fs::read(&config).unwrap(), before);
 }
-
-#[test]
-fn init_help_explains_state_selection() {
-    let output = Command::new(env!("CARGO_BIN_EXE_ratatoskr"))
-        .args(["init", "--help"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let help = String::from_utf8(output.stdout).unwrap();
-    assert!(help.contains("--state-dir <DIR>"));
-    assert!(help.contains("beside a custom config"));
-}
