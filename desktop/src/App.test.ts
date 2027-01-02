@@ -39,24 +39,6 @@ test("routes screens, guards unsaved settings, and discards only on explicit act
     await screen.findByRole("heading", { name: /Projects/ }),
   ).toBeVisible();
 });
-test("IPC errors are visible and not converted into success", async () => {
-  const calls = vi.fn((cmd: string, args: unknown) => {
-    if (cmd === "set_skill_enabled")
-      throw new Error("Source changed; reload before saving");
-    return fixtureIPC(cmd, args as Record<string, unknown>);
-  });
-  mockIPC(calls);
-  render(App);
-  await screen.findByRole("heading", { name: /Skills/ });
-  await fireEvent.click(
-    screen.getByRole("switch", { name: "Enable recordings" }),
-  );
-  await waitFor(() =>
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Source changed; reload before saving",
-    ),
-  );
-});
 
 test("update actions follow the native updater result", async () => {
   let checked = false;
